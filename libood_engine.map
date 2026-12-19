@@ -1,0 +1,64 @@
+GOMP_1.0 {
+    global:
+        GOMP_barrier;
+        GOMP_critical_start;
+        GOMP_critical_end;
+        GOMP_critical_name_start;
+        GOMP_critical_name_end;
+        GOMP_single_start;
+        GOMP_loop_static_start;
+        GOMP_loop_static_next;
+        GOMP_loop_dynamic_start;
+        GOMP_loop_dynamic_next;
+        GOMP_loop_guided_start;
+        GOMP_loop_guided_next;
+        GOMP_loop_runtime_start;
+        GOMP_loop_runtime_next;
+        GOMP_loop_end;
+        GOMP_loop_end_nowait;
+};
+
+GOMP_4.0 {
+    global:
+        GOMP_parallel;
+        GOMP_parallel_loop_static;
+        GOMP_parallel_loop_dynamic;
+        GOMP_parallel_loop_guided;
+        GOMP_parallel_loop_runtime;
+} GOMP_1.0;
+
+GOMP_4.5 {
+    global:
+        GOMP_loop_nonmonotonic_dynamic_start;
+        GOMP_loop_nonmonotonic_dynamic_next;
+        GOMP_loop_nonmonotonic_guided_start;
+        GOMP_loop_nonmonotonic_guided_next;
+        GOMP_parallel_loop_nonmonotonic_dynamic;
+        GOMP_parallel_loop_nonmonotonic_guided;
+} GOMP_4.0;
+
+GOMP_5.0 {
+    global:
+        GOMP_loop_maybe_nonmonotonic_runtime_start;
+        GOMP_loop_maybe_nonmonotonic_runtime_next;
+        GOMP_parallel_loop_maybe_nonmonotonic_runtime;
+} GOMP_4.5;
+
+OMP_1.0 {
+    global:
+        omp_get_thread_num;
+        omp_get_num_threads;
+        omp_get_max_threads;
+        omp_set_num_threads;
+        omp_in_parallel;
+};
+
+LIBOOD_0.6 {
+    global:
+        ood_*;
+    Java_OodRobBridge_nativeTickBatch;
+    Java_io_jxlab_ood_OodRobBridge_nativeTickBatch;
+    Java_io_jxlab_ood_OodPaperPlugin_00024OodRobBridge_nativeTickBatch;
+    local:
+        *;
+};

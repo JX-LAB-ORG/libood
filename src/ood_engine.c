@@ -1,0 +1,817 @@
+/*
+ * libood_engine.so - Standalone Runnable Out-of-Order Execution Engine
+ *
+ * Dual-mode ELF shared object (inspired by ld-linux.so / libc.so):
+ *   1. Direct Launcher Mode:
+ *        ./libood_engine.so [--verbose] [--threads=N] <target_binary> [args...]
+ *      Resolves itself via /proc/self/exe, injects itself into LD_PRELOAD, and execvp()s
+ *      the target binary with zero wrapper scripts and zero recompilation.
+ *   2. Interposition Engine Mode (active inside the target process):
+ *      Intercepts standard GNU OpenMP (libgomp) parallel regions and dynamic/guided/runtime
+ *      loops, replacing global-atomic/mutex loop scheduling with libood's per-core
+ *      Chase-Lev lock-free work-stealing deques and persistent spin-adaptive worker pool.
+ */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include "ood.h"
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <sys/syscall.h>
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <string.h>
+#include <stdatomic.h>
+#include <pthread.h>
+#include <unistd.h>
+#include <limits.h>
+#include <sched.h>
+#include <pwd.h>
+
+#if defined(__x86_64__)
+const char ood_elf_interp[] __attribute__((section(".interp"), used)) = "/lib64/ld-linux-x86-64.so.2";
+#elif defined(__aarch64__)
+const char ood_elf_interp[] __attribute__((section(".interp"), used)) = "/lib/ld-linux-aarch64.so.1";
+#endif
+
+#if defined(__x86_64__) || defined(__i386__)
+#define ENG_PAUSE() __asm__ __volatile__("pause" ::: "memory")
+#elif defined(__aarch64__)
+#define ENG_PAUSE() __asm__ __volatile__("yield" ::: "memory")
+#else
+#define ENG_PAUSE() sched_yield()
+#endif
+
+/* =========================================================================
+ * 1. Persistent libood OpenMP Runtime Replacement (Chase-Lev Loop Engine)
+ * ========================================================================= */
+
+#define ENG_MAX_THREADS 128
+
+typedef struct {
+    long start;
+    long end;
+} eng_chunk_t;
+
+typedef struct {
+    _Alignas(64) _Atomic int64_t top;
+    _Alignas(64) _Atomic int64_t bottom;
+    _Alignas(64) eng_chunk_t    *buf;
+    uint32_t                     cap;
+    uint32_t                     mask;
+    uint32_t                     rng;
+} eng_deque_t;
+
+typedef struct {
+    _Atomic uint64_t loop_gen;
+    _Atomic uint32_t init_done;
+    _Atomic uint32_t barrier_count;
+    _Atomic uint32_t barrier_sense;
+    _Atomic uint32_t single_claimed;
+    long             incr;
+    bool             active;
+    eng_deque_t      deques[ENG_MAX_THREADS];
+} eng_loop_state_t;
+
+static ood_cpu_pool_t  *g_pool          = NULL;
+static uint32_t         g_max_threads   = 1;
+static int              g_verbose       = 0;
+static int              g_initialized   = 0;
+static pthread_mutex_t  g_crit_mtx      = PTHREAD_MUTEX_INITIALIZER;
+static eng_loop_state_t g_loop;
+
+static _Atomic uint64_t g_stat_regions  = 0;
+static _Atomic uint64_t g_stat_loops    = 0;
+static _Atomic uint64_t g_stat_steals   = 0;
+
+typedef struct {
+    _Alignas(64) uintptr_t sp_anchor;
+    uint32_t nthreads;
+    int      in_parallel;
+    uint64_t loop_gen;
+    uint32_t bar_sense;
+} eng_wctx_t;
+
+static eng_wctx_t g_wctx[ENG_MAX_THREADS];
+static _Atomic uint32_t g_active_nt = 1;
+
+static inline uint32_t eng_current_wid(void) {
+    uint32_t nt = atomic_load_explicit(&g_active_nt, memory_order_relaxed);
+    if (nt <= 1) return 0;
+    volatile int marker = 0;
+    uintptr_t sp = (uintptr_t)&marker;
+    for (uint32_t i = 0; i < nt; i++) {
+        uintptr_t a = g_wctx[i].sp_anchor;
+        if (a != 0) {
+            uintptr_t diff = (a > sp) ? (a - sp) : (sp - a);
+            if (diff < (256u * 1024u)) return i;
+        }
+    }
+    return 0;
+}
+
+static void eng_ensure_init(void);
+void ood_engine_preinit(void) {
+    eng_ensure_init();
+}
+
+static inline uint32_t eng_xorshift32(uint32_t *s) {
+    uint32_t x = *s;
+    x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+    *s = x;
+    return x;
+}
+
+static void eng_deque_init(eng_deque_t *dq, uint32_t cap, uint32_t wid) {
+    uint32_t p2 = 256;
+    while (p2 < cap && p2 < (1u << 20)) p2 <<= 1;
+    dq->buf  = (eng_chunk_t *)aligned_alloc(64, sizeof(eng_chunk_t) * p2);
+    dq->cap  = p2;
+    dq->mask = p2 - 1;
+    dq->rng  = 0x9E3779B9u ^ (wid * 2654435761u + 1u);
+    atomic_init(&dq->top, 0);
+    atomic_init(&dq->bottom, 0);
+}
+
+static inline void eng_deque_reset(eng_deque_t *dq) {
+    atomic_store_explicit(&dq->top, 0, memory_order_relaxed);
+    atomic_store_explicit(&dq->bottom, 0, memory_order_relaxed);
+}
+
+static inline void eng_deque_push(eng_deque_t *dq, eng_chunk_t ch) {
+    int64_t b = atomic_load_explicit(&dq->bottom, memory_order_relaxed);
+    dq->buf[(uint32_t)b & dq->mask] = ch;
+    atomic_thread_fence(memory_order_release);
+    atomic_store_explicit(&dq->bottom, b + 1, memory_order_relaxed);
+}
+
+static inline bool eng_deque_pop(eng_deque_t *dq, eng_chunk_t *out) {
+    int64_t b = atomic_load_explicit(&dq->bottom, memory_order_relaxed) - 1;
+    atomic_store_explicit(&dq->bottom, b, memory_order_relaxed);
+    atomic_thread_fence(memory_order_seq_cst);
+    int64_t t = atomic_load_explicit(&dq->top, memory_order_relaxed);
+    if (t <= b) {
+        eng_chunk_t item = dq->buf[(uint32_t)b & dq->mask];
+        if (t == b) {
+            if (!atomic_compare_exchange_strong_explicit(
+                    &dq->top, &t, t + 1, memory_order_seq_cst, memory_order_relaxed)) {
+                atomic_store_explicit(&dq->bottom, b + 1, memory_order_relaxed);
+                return false;
+            }
+            atomic_store_explicit(&dq->bottom, b + 1, memory_order_relaxed);
+        }
+        *out = item;
+        return true;
+    }
+    atomic_store_explicit(&dq->bottom, b + 1, memory_order_relaxed);
+    return false;
+}
+
+static inline bool eng_deque_steal(eng_deque_t *dq, eng_chunk_t *out) {
+    int64_t t = atomic_load_explicit(&dq->top, memory_order_acquire);
+    atomic_thread_fence(memory_order_seq_cst);
+    int64_t b = atomic_load_explicit(&dq->bottom, memory_order_acquire);
+    if (t < b) {
+        eng_chunk_t item = dq->buf[(uint32_t)t & dq->mask];
+        if (atomic_compare_exchange_strong_explicit(
+                &dq->top, &t, t + 1, memory_order_seq_cst, memory_order_relaxed)) {
+            *out = item;
+            return true;
+        }
+    }
+    return false;
+}
+
+static void eng_ensure_init(void) {
+    if (g_initialized) return;
+    const char *env_v = getenv("OOD_ENGINE_VERBOSE");
+    if (env_v && env_v[0] == '1') g_verbose = 1;
+
+    uint32_t req_t = 0;
+    const char *env_t = getenv("OOD_ENGINE_THREADS");
+    if (!env_t) env_t = getenv("OMP_NUM_THREADS");
+    if (env_t && atoi(env_t) > 0) req_t = (uint32_t)atoi(env_t);
+
+    ood_cpu_config_t cfg = { .num_threads = req_t, .deque_capacity = 4096, .spin_iters = 4000 };
+    g_pool = ood_cpu_create(&cfg);
+    g_max_threads = ood_cpu_num_threads(g_pool);
+    if (g_max_threads > ENG_MAX_THREADS) g_max_threads = ENG_MAX_THREADS;
+
+    atomic_init(&g_loop.loop_gen, 0);
+    atomic_init(&g_loop.init_done, 0);
+    atomic_init(&g_loop.barrier_count, 0);
+    atomic_init(&g_loop.barrier_sense, 0);
+    atomic_init(&g_loop.single_claimed, 0);
+    for (uint32_t i = 0; i < g_max_threads; i++) {
+        eng_deque_init(&g_loop.deques[i], 8192, i);
+    }
+    g_initialized = 1;
+}
+
+__attribute__((constructor))
+static void eng_ctor(void) {
+    /* Only initialize when preloaded into a target binary (not when running standalone launcher) */
+    const char *pre = getenv("LD_PRELOAD");
+    if (pre && strstr(pre, "libood_engine")) {
+        eng_ensure_init();
+    }
+}
+
+__attribute__((destructor))
+static void eng_dtor(void) {
+    if (!g_initialized) return;
+    if (g_verbose) {
+        fprintf(stderr,
+                "[libood_engine v%d.%d.%d] threads=%u | parallel_regions=%llu | chase_lev_loops=%llu | cross_core_steals=%llu\n",
+                OOD_VERSION_MAJOR, OOD_VERSION_MINOR, OOD_VERSION_PATCH,
+                g_max_threads,
+                (unsigned long long)atomic_load(&g_stat_regions),
+                (unsigned long long)atomic_load(&g_stat_loops),
+                (unsigned long long)atomic_load(&g_stat_steals));
+    }
+    if (g_pool) { ood_cpu_destroy(g_pool); g_pool = NULL; }
+    for (uint32_t i = 0; i < g_max_threads; i++) {
+        free(g_loop.deques[i].buf);
+        g_loop.deques[i].buf = NULL;
+    }
+    g_initialized = 0;
+}
+
+/* --- OpenMP Team Dispatch via libood Persistent Pool --- */
+
+typedef struct {
+    void (*fn)(void *);
+    void  *data;
+    uint32_t nthreads;
+} eng_par_ctx_t;
+
+static void eng_par_worker(uint32_t wid, size_t begin, size_t end, void *vctx) {
+    (void)begin; (void)end;
+    eng_par_ctx_t *pc = (eng_par_ctx_t *)vctx;
+    if (wid >= pc->nthreads) return;
+    volatile int anchor = 0;
+    g_wctx[wid].sp_anchor   = (uintptr_t)&anchor;
+    g_wctx[wid].nthreads    = pc->nthreads;
+    g_wctx[wid].in_parallel = 1;
+    g_wctx[wid].loop_gen    = atomic_load_explicit(&g_loop.loop_gen, memory_order_acquire);
+    g_wctx[wid].bar_sense   = atomic_load_explicit(&g_loop.barrier_sense, memory_order_acquire);
+    pc->fn(pc->data);
+    g_wctx[wid].in_parallel = 0;
+    g_wctx[wid].nthreads    = 1;
+    g_wctx[wid].sp_anchor   = 0;
+}
+
+void GOMP_parallel(void (*fn)(void *), void *data, unsigned num_threads, unsigned int flags) {
+    (void)flags;
+    eng_ensure_init();
+    atomic_fetch_add_explicit(&g_stat_regions, 1, memory_order_relaxed);
+
+    uint32_t nt = (num_threads > 0 && num_threads <= g_max_threads) ? num_threads : g_max_threads;
+    uint32_t cwid = eng_current_wid();
+    if (nt <= 1 || g_wctx[cwid].in_parallel) {
+        fn(data);
+        return;
+    }
+    atomic_store_explicit(&g_active_nt, nt, memory_order_release);
+
+    atomic_store_explicit(&g_loop.init_done, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_loop.barrier_count, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_loop.single_claimed, 0, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_loop.loop_gen, 1, memory_order_release);
+
+    eng_par_ctx_t pc = { .fn = fn, .data = data, .nthreads = nt };
+    ood_dispatch_opts_t dopts = { .policy = OOD_POLICY_STATIC, .grain_size = 1, .expected_skew = 0 };
+    ood_cpu_parallel_for(g_pool, (size_t)nt, &dopts, eng_par_worker, &pc);
+}
+
+void GOMP_barrier(void) {
+    uint32_t wid = eng_current_wid();
+    uint32_t nt = g_wctx[wid].nthreads;
+    if (nt <= 1) return;
+    uint32_t my_sense = g_wctx[wid].bar_sense ^ 1u;
+    g_wctx[wid].bar_sense = my_sense;
+    if (atomic_fetch_add_explicit(&g_loop.barrier_count, 1, memory_order_acq_rel) == nt - 1u) {
+        atomic_store_explicit(&g_loop.barrier_count, 0, memory_order_relaxed);
+        atomic_store_explicit(&g_loop.init_done, 0, memory_order_relaxed);
+        atomic_store_explicit(&g_loop.single_claimed, 0, memory_order_relaxed);
+        atomic_store_explicit(&g_loop.barrier_sense, my_sense, memory_order_release);
+    } else {
+        while (atomic_load_explicit(&g_loop.barrier_sense, memory_order_acquire) != my_sense) {
+            ENG_PAUSE();
+        }
+    }
+}
+
+void GOMP_critical_start(void) { pthread_mutex_lock(&g_crit_mtx); }
+void GOMP_critical_end(void)   { pthread_mutex_unlock(&g_crit_mtx); }
+void GOMP_critical_name_start(void **pptr) { (void)pptr; pthread_mutex_lock(&g_crit_mtx); }
+void GOMP_critical_name_end(void **pptr)   { (void)pptr; pthread_mutex_unlock(&g_crit_mtx); }
+
+bool GOMP_single_start(void) {
+    return atomic_exchange_explicit(&g_loop.single_claimed, 1, memory_order_acq_rel) == 0;
+}
+
+int omp_get_thread_num(void)  { return (int)eng_current_wid(); }
+ood_cpu_pool_t *ood_engine_shared_pool(void) { eng_ensure_init(); return g_pool; }
+
+int omp_get_num_threads(void) { uint32_t w = eng_current_wid(); return (int)(g_wctx[w].nthreads ? g_wctx[w].nthreads : 1u); }
+int omp_get_max_threads(void) { eng_ensure_init(); return (int)g_max_threads; }
+int omp_in_parallel(void)     { return g_wctx[eng_current_wid()].in_parallel; }
+void omp_set_num_threads(int n) {
+    eng_ensure_init();
+    if (n > 0 && (uint32_t)n <= ood_cpu_num_threads(g_pool)) g_max_threads = (uint32_t)n;
+}
+
+/* --- Chase-Lev Lock-Free Loop Distributor (Replaces libgomp Global Atomic Contention) --- */
+
+static bool eng_loop_next_common(long *istart, long *iend) {
+    uint32_t wid = eng_current_wid();
+    uint32_t nt  = g_wctx[wid].nthreads ? g_wctx[wid].nthreads : 1u;
+    eng_chunk_t ch;
+
+    /* 1. Zero-contention local LIFO pop */
+    if (eng_deque_pop(&g_loop.deques[wid], &ch)) {
+        *istart = ch.start;
+        *iend   = ch.end;
+        return true;
+    }
+
+    /* 2. Local deque dry -> FIFO steal from peer workers */
+    if (nt > 1) {
+        uint32_t start = eng_xorshift32(&g_loop.deques[wid].rng) % nt;
+        for (uint32_t i = 0; i < nt; i++) {
+            uint32_t victim = (start + i) % nt;
+            if (victim == wid) continue;
+            if (eng_deque_steal(&g_loop.deques[victim], &ch)) {
+                atomic_fetch_add_explicit(&g_stat_steals, 1, memory_order_relaxed);
+                *istart = ch.start;
+                *iend   = ch.end;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool eng_loop_start_common(long start, long end, long incr, long chunk_size,
+                                  long *istart, long *iend) {
+    uint32_t nt = g_wctx[eng_current_wid()].nthreads ? g_wctx[eng_current_wid()].nthreads : 1u;
+    if (nt <= 1) {
+        if ((incr > 0 && start >= end) || (incr < 0 && start <= end) || incr == 0) return false;
+        *istart = start; *iend = end;
+        return true;
+    }
+
+    /* First thread to reach this loop partitions chunks into per-worker Chase-Lev deques */
+    uint32_t expected = 0;
+    if (atomic_compare_exchange_strong_explicit(
+            &g_loop.init_done, &expected, 1, memory_order_acq_rel, memory_order_acquire)) {
+        atomic_fetch_add_explicit(&g_stat_loops, 1, memory_order_relaxed);
+        g_loop.incr = incr;
+        for (uint32_t i = 0; i < nt; i++) eng_deque_reset(&g_loop.deques[i]);
+
+        if (incr > 0 && start < end) {
+            long total_iters = (end - start + incr - 1) / incr;
+            long cs = (chunk_size > 0) ? chunk_size : 0;
+            if (cs == 0) {
+                cs = total_iters / (long)(nt * 32u);
+                if (cs < 1) cs = 1;
+            }
+            long max_chunks = (long)nt * (long)(g_loop.deques[0].cap - 2u);
+            if ((total_iters + cs - 1) / cs > max_chunks) {
+                cs = (total_iters + max_chunks - 1) / max_chunks;
+            }
+            long total_chunks = (total_iters + cs - 1) / cs;
+            long chunks_per_w = (total_chunks + (long)nt - 1) / (long)nt;
+            for (long c = 0; c < total_chunks; c++) {
+                uint32_t owner = (uint32_t)(c / chunks_per_w);
+                if (owner >= nt) owner = nt - 1u;
+                eng_chunk_t ch;
+                ch.start = start + c * cs * incr;
+                ch.end   = ch.start + cs * incr;
+                if (ch.end > end) ch.end = end;
+                eng_deque_push(&g_loop.deques[owner], ch);
+            }
+        }
+        atomic_store_explicit(&g_loop.init_done, 2, memory_order_release);
+    } else {
+        while (atomic_load_explicit(&g_loop.init_done, memory_order_acquire) < 2) {
+            ENG_PAUSE();
+        }
+    }
+
+    return eng_loop_next_common(istart, iend);
+}
+
+static void eng_partition_loop_deques(uint32_t nt, long start, long end, long incr, long chunk_size) {
+    atomic_fetch_add_explicit(&g_stat_loops, 1, memory_order_relaxed);
+    g_loop.incr = incr;
+    for (uint32_t i = 0; i < nt; i++) eng_deque_reset(&g_loop.deques[i]);
+    if (incr > 0 && start < end) {
+        long total_iters = (end - start + incr - 1) / incr;
+        long cs = (chunk_size > 0) ? chunk_size : 0;
+        if (cs == 0) {
+            cs = total_iters / (long)(nt * 32u);
+            if (cs < 1) cs = 1;
+        }
+        long max_chunks = (long)nt * (long)(g_loop.deques[0].cap - 2u);
+        if ((total_iters + cs - 1) / cs > max_chunks) {
+            cs = (total_iters + max_chunks - 1) / max_chunks;
+        }
+        long total_chunks = (total_iters + cs - 1) / cs;
+        long chunks_per_w = (total_chunks + (long)nt - 1) / (long)nt;
+        for (long c = 0; c < total_chunks; c++) {
+            uint32_t owner = (uint32_t)(c / chunks_per_w);
+            if (owner >= nt) owner = nt - 1u;
+            eng_chunk_t ch;
+            ch.start = start + c * cs * incr;
+            ch.end   = ch.start + cs * incr;
+            if (ch.end > end) ch.end = end;
+            eng_deque_push(&g_loop.deques[owner], ch);
+        }
+    }
+}
+
+static void eng_parallel_loop_common(void (*fn)(void *), void *data, unsigned num_threads,
+                                     long start, long end, long incr, long chunk_size, unsigned flags) {
+    (void)flags;
+    eng_ensure_init();
+    atomic_fetch_add_explicit(&g_stat_regions, 1, memory_order_relaxed);
+    uint32_t nt = (num_threads > 0 && num_threads <= g_max_threads) ? num_threads : g_max_threads;
+    uint32_t cwid = eng_current_wid();
+    if (nt <= 1 || g_wctx[cwid].in_parallel) {
+        eng_partition_loop_deques(1, start, end, incr, chunk_size);
+        fn(data);
+        return;
+    }
+    atomic_store_explicit(&g_active_nt, nt, memory_order_release);
+    eng_partition_loop_deques(nt, start, end, incr, chunk_size);
+    atomic_store_explicit(&g_loop.init_done, 2, memory_order_release);
+    atomic_store_explicit(&g_loop.barrier_count, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_loop.single_claimed, 0, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_loop.loop_gen, 1, memory_order_release);
+
+    eng_par_ctx_t pc = { .fn = fn, .data = data, .nthreads = nt };
+    ood_dispatch_opts_t dopts = { .policy = OOD_POLICY_STATIC, .grain_size = 1, .expected_skew = 0 };
+    ood_cpu_parallel_for(g_pool, (size_t)nt, &dopts, eng_par_worker, &pc);
+}
+
+void GOMP_parallel_loop_static(void (*fn)(void *), void *d, unsigned nt, long s, long e, long i, long cs, unsigned f) {
+    eng_parallel_loop_common(fn, d, nt, s, e, i, cs, f);
+}
+void GOMP_parallel_loop_dynamic(void (*fn)(void *), void *d, unsigned nt, long s, long e, long i, long cs, unsigned f) {
+    eng_parallel_loop_common(fn, d, nt, s, e, i, cs, f);
+}
+void GOMP_parallel_loop_nonmonotonic_dynamic(void (*fn)(void *), void *d, unsigned nt, long s, long e, long i, long cs, unsigned f) {
+    eng_parallel_loop_common(fn, d, nt, s, e, i, cs, f);
+}
+void GOMP_parallel_loop_guided(void (*fn)(void *), void *d, unsigned nt, long s, long e, long i, long cs, unsigned f) {
+    eng_parallel_loop_common(fn, d, nt, s, e, i, cs, f);
+}
+void GOMP_parallel_loop_nonmonotonic_guided(void (*fn)(void *), void *d, unsigned nt, long s, long e, long i, long cs, unsigned f) {
+    eng_parallel_loop_common(fn, d, nt, s, e, i, cs, f);
+}
+void GOMP_parallel_loop_runtime(void (*fn)(void *), void *d, unsigned nt, long s, long e, long i, unsigned f) {
+    eng_parallel_loop_common(fn, d, nt, s, e, i, 0, f);
+}
+void GOMP_parallel_loop_maybe_nonmonotonic_runtime(void (*fn)(void *), void *d, unsigned nt, long s, long e, long i, unsigned f) {
+    eng_parallel_loop_common(fn, d, nt, s, e, i, 0, f);
+}
+
+bool GOMP_loop_static_start(long s, long e, long incr, long cs, long *is, long *ie) {
+    return eng_loop_start_common(s, e, incr, cs, is, ie);
+}
+bool GOMP_loop_static_next(long *is, long *ie) {
+    return eng_loop_next_common(is, ie);
+}
+
+bool GOMP_loop_dynamic_start(long s, long e, long incr, long cs, long *is, long *ie) {
+    return eng_loop_start_common(s, e, incr, cs, is, ie);
+}
+bool GOMP_loop_dynamic_next(long *is, long *ie) {
+    return eng_loop_next_common(is, ie);
+}
+bool GOMP_loop_nonmonotonic_dynamic_start(long s, long e, long incr, long cs, long *is, long *ie) {
+    return eng_loop_start_common(s, e, incr, cs, is, ie);
+}
+bool GOMP_loop_nonmonotonic_dynamic_next(long *is, long *ie) {
+    return eng_loop_next_common(is, ie);
+}
+bool GOMP_loop_guided_start(long s, long e, long incr, long cs, long *is, long *ie) {
+    return eng_loop_start_common(s, e, incr, cs, is, ie);
+}
+bool GOMP_loop_guided_next(long *is, long *ie) {
+    return eng_loop_next_common(is, ie);
+}
+bool GOMP_loop_nonmonotonic_guided_start(long s, long e, long incr, long cs, long *is, long *ie) {
+    return eng_loop_start_common(s, e, incr, cs, is, ie);
+}
+bool GOMP_loop_nonmonotonic_guided_next(long *is, long *ie) {
+    return eng_loop_next_common(is, ie);
+}
+bool GOMP_loop_runtime_start(long s, long e, long incr, long *is, long *ie) {
+    return eng_loop_start_common(s, e, incr, 0, is, ie);
+}
+bool GOMP_loop_runtime_next(long *is, long *ie) {
+    return eng_loop_next_common(is, ie);
+}
+bool GOMP_loop_maybe_nonmonotonic_runtime_start(long s, long e, long incr, long *is, long *ie) {
+    return eng_loop_start_common(s, e, incr, 0, is, ie);
+}
+bool GOMP_loop_maybe_nonmonotonic_runtime_next(long *is, long *ie) {
+    return eng_loop_next_common(is, ie);
+}
+void GOMP_loop_end(void)        { GOMP_barrier(); }
+void GOMP_loop_end_nowait(void) { /* barrier-free exit */ }
+
+/* =========================================================================
+ * 2. Standalone Runnable ELF Entry Point (./libood_engine.so <binary> ...)
+ * ========================================================================= */
+
+extern char **environ;
+extern void __attribute__((noreturn)) ood_elf_load_and_jump(int target_argc, char **target_argv, char **envp, int verbose);
+
+typedef struct {
+    int fd;
+} ood_fd_prov_ctx_t;
+
+static ssize_t ood_fd_prov_read(void *vctx, uint64_t off, size_t len, void *dst) {
+    ood_fd_prov_ctx_t *fc = (ood_fd_prov_ctx_t *)vctx;
+    return pread(fc->fd, dst, len, (off_t)off);
+}
+
+static bool ood_find_optional_bin(const char *env_name, const char *bin_name, char *out, size_t out_sz) {
+    const char *ev = getenv(env_name);
+    if (ev && ev[0] && access(ev, X_OK) == 0) {
+        snprintf(out, out_sz, "%s", ev);
+        return true;
+    }
+    char self_dir[PATH_MAX];
+    ssize_t n = readlink("/proc/self/exe", self_dir, sizeof(self_dir) - 1);
+    if (n > 0) {
+        self_dir[n] = '\0';
+        char *sl = strrchr(self_dir, '/');
+        if (sl) {
+            *sl = '\0';
+            int w = snprintf(out, out_sz, "%s/%s", self_dir, bin_name);
+            if (w > 0 && (size_t)w < out_sz && access(out, X_OK) == 0) return true;
+        }
+    }
+    const char *path_env = getenv("PATH");
+    if (path_env) {
+        char copy[PATH_MAX * 2];
+        snprintf(copy, sizeof(copy), "%s", path_env);
+        char *saveptr = NULL;
+        for (char *dir = strtok_r(copy, ":", &saveptr); dir; dir = strtok_r(NULL, ":", &saveptr)) {
+            int w = snprintf(out, out_sz, "%s/%s", dir, bin_name);
+            if (w > 0 && (size_t)w < out_sz && access(out, X_OK) == 0) return true;
+        }
+    }
+    return false;
+}
+
+static void ood_dispatch_universal(int target_argc, char **target_argv, char **envp, int verbose) {
+    const char *target = target_argv[0];
+    uint8_t head[16];
+    ssize_t hn = 0;
+    int fd = open(target, O_RDONLY);
+    if (fd >= 0) {
+        hn = read(fd, head, sizeof(head));
+        if (hn < 0) hn = 0;
+        close(fd);
+    }
+    ood_target_kind_t kind = ood_detect_target_kind(target, head, (size_t)hn);
+
+    if (kind == OOD_TARGET_SOURCE_PY || kind == OOD_TARGET_SOURCE_JS || kind == OOD_TARGET_SOURCE_C) {
+        char voxc_bin[PATH_MAX];
+        if (!ood_find_optional_bin("OOD_VOXC_BIN", "voxc", voxc_bin, sizeof(voxc_bin))) {
+            fprintf(stderr,
+                    "[libood_driver] detected %s (%s), optional 'voxc' compiler not found in PATH or OOD_VOXC_BIN.\n"
+                    "  Set OOD_VOXC_BIN=/path/to/voxc to enable zero-disk instant native compile+run.\n",
+                    ood_target_kind_name(kind), target);
+            _exit(127);
+        }
+        int mfd = (int)syscall(SYS_memfd_create, "ood_voxc_elf", 0u);
+        if (mfd < 0) { perror("libood_driver: memfd_create"); _exit(127); }
+        char out_path[64];
+        snprintf(out_path, sizeof(out_path), "/proc/self/fd/%d", mfd);
+
+        pid_t pid = fork();
+        if (pid == 0) {
+            execl(voxc_bin, voxc_bin, "build-elf", target, out_path, (char *)NULL);
+            _exit(127);
+        }
+        int status = 0;
+        if (pid < 0 || waitpid(pid, &status, 0) < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+            fprintf(stderr, "[libood_driver] voxc build-elf failed for %s\n", target);
+            close(mfd);
+            _exit(127);
+        }
+        struct stat st;
+        if (fstat(mfd, &st) != 0 || st.st_size <= 0) { close(mfd); _exit(127); }
+        ood_fd_prov_ctx_t fctx = { .fd = mfd };
+        ood_page_provider_t prov = {
+            .ctx = &fctx,
+            .read_at = ood_fd_prov_read,
+            .total_size = (uint64_t)st.st_size,
+            .virtual_name = target
+        };
+        ood_elf_exec_stream(&prov, target_argc, target_argv, envp, verbose);
+    }
+
+    if (kind == OOD_TARGET_CFS || kind == OOD_TARGET_CPENC) {
+        fprintf(stderr,
+                "[libood_driver] detected %s container (%s).\n"
+                "  Attach a libcfs/cpenc stream provider via ood_elf_exec_stream() or OOD_PLUGIN_DIR.\n",
+                ood_target_kind_name(kind), target);
+        _exit(127);
+    }
+
+    ood_elf_load_and_jump(target_argc, target_argv, envp, verbose);
+}
+
+
+static void __attribute__((used, noreturn)) ood_engine_main(int argc, char **argv) {
+    char **envp = &argv[argc + 1];
+    int argi = 1;
+    int direct_load = 1;
+    int verbose_flag = 0;
+    int shell_mode = 0;
+    while (argi < argc && argv[argi][0] == '-') {
+        if (strcmp(argv[argi], "--preload") == 0) {
+            direct_load = 0;
+            argi++;
+        } else if (strcmp(argv[argi], "--load") == 0 || strcmp(argv[argi], "-l") == 0) {
+            direct_load = 1;
+            argi++;
+        } else if (strcmp(argv[argi], "--verbose") == 0 || strcmp(argv[argi], "-v") == 0) {
+            verbose_flag = 1;
+            setenv("OOD_ENGINE_VERBOSE", "1", 1);
+            argi++;
+        } else if (strcmp(argv[argi], "--shell") == 0 || strcmp(argv[argi], "-s") == 0) {
+            shell_mode = 1;
+            argi++;
+        } else if (strcmp(argv[argi], "--pin") == 0) {
+            setenv("OOD_ENGINE_PIN", "1", 1);
+            argi++;
+        } else if (strcmp(argv[argi], "--fakecpu") == 0) {
+            setenv("OOD_FAKE_CPU", "1", 1);
+            argi++;
+        } else if (strncmp(argv[argi], "--fakecpu=", 10) == 0) {
+            setenv("OOD_FAKE_CPU", argv[argi] + 10, 1);
+            argi++;
+        } else if (strcmp(argv[argi], "--fakegpu") == 0) {
+            setenv("OOD_FAKE_GPU", "1", 1);
+            argi++;
+        } else if (strncmp(argv[argi], "--fakegpu=", 10) == 0) {
+            setenv("OOD_FAKE_GPU", argv[argi] + 10, 1);
+            argi++;
+        } else if (strncmp(argv[argi], "--gemm=", 7) == 0) {
+            setenv("OOD_GEMM_MODE", argv[argi] + 7, 1);
+            argi++;
+        } else if (strncmp(argv[argi], "--threads=", 10) == 0) {
+            setenv("OOD_ENGINE_THREADS", argv[argi] + 10, 1);
+            argi++;
+        } else if (strcmp(argv[argi], "--vk") == 0) {
+            setenv("OOD_VK_SANDBOX", "1", 1);
+            argi++;
+        } else if (strcmp(argv[argi], "--version") == 0) {
+            ood_smt_topology_t topo;
+            ood_smt_detect(&topo);
+            const char *mstr = (topo.mode == OOD_SMT_TRUE_SHARED) ? "SHARED_L1D" :
+                               (topo.mode == OOD_SMT_VIRTUALIZED_DISJOINT) ? "VIRTUALIZED_DISJOINT" : "NONE";
+            printf("libood_engine.so v%d.%d.%d (Runnable Chase-Lev OOD Interposition Engine)\n",
+                   OOD_VERSION_MAJOR, OOD_VERSION_MINOR, OOD_VERSION_PATCH);
+            const ood_abi_v1_t *abi = ood_get_abi_v1();
+            char voxc_p[PATH_MAX];
+            bool has_voxc = ood_find_optional_bin("OOD_VOXC_BIN", "voxc", voxc_p, sizeof(voxc_p));
+            printf("  Ecosystem ABI: v%u (AT_OOD_ABI=0x%x, struct=%u B) | voxc=%s\n",
+                   abi->version, (unsigned)AT_OOD_ABI, abi->struct_size, has_voxc ? voxc_p : "optional/not-found");
+            printf("  CPU Topology : logical=%d | SMT_mode=%s | hop=%.1f ns\n",
+                   topo.num_logical, mstr, topo.probe_hop_ns);
+            fflush(stdout);
+            _exit(0);
+        } else if (strcmp(argv[argi], "--") == 0) {
+            argi++;
+            break;
+        } else {
+            break;
+        }
+    }
+
+    if (shell_mode) {
+        char self_path[PATH_MAX];
+        ssize_t n = readlink("/proc/self/exe", self_path, sizeof(self_path) - 1);
+        if (n <= 0) {
+            perror("libood_engine: readlink(/proc/self/exe)");
+            _exit(127);
+        }
+        self_path[n] = '\0';
+
+        struct passwd *pw = getpwuid(getuid());
+        const char *uname = (pw && pw->pw_name && pw->pw_name[0]) ? pw->pw_name : getenv("USER");
+        if (!uname || !uname[0]) uname = "user";
+
+        char ps1[256];
+        snprintf(ps1, sizeof(ps1), "libood-%s:\\w# ", uname);
+        unsetenv("BASH_ENV");
+        unsetenv("ENV");
+        setenv("PS1", ps1, 1);
+        setenv("OOD_ENGINE_SELF", self_path, 1);
+        setenv("OOD_SHELL_ACTIVE", "1", 1);
+
+        const char *sh = "/bin/bash";
+        if (access(sh, X_OK) != 0) {
+            const char *env_sh = getenv("SHELL");
+            sh = (env_sh && access(env_sh, X_OK) == 0) ? env_sh : "/bin/sh";
+        }
+
+        int extra = argc - argi;
+        int sh_argc = 0;
+        char *sh_argv[1024];
+        sh_argv[sh_argc++] = (char *)sh;
+        if (strstr(sh, "bash") != NULL) {
+            sh_argv[sh_argc++] = (char *)"--norc";
+        }
+        if (extra == 0 && isatty(0)) {
+            sh_argv[sh_argc++] = (char *)"-i";
+        }
+        for (int i = 0; i < extra && sh_argc < 1023; i++) {
+            sh_argv[sh_argc++] = argv[argi + i];
+        }
+        sh_argv[sh_argc] = NULL;
+
+        if (isatty(2) || verbose_flag) {
+            fprintf(stderr, "[libood_shell] active | prompt='libood-%s:/#' | loader=%s\n", uname, self_path);
+            fflush(stderr);
+        }
+
+        ood_engine_preinit();
+        ood_elf_load_and_jump(sh_argc, sh_argv, environ, verbose_flag);
+    }
+
+    if (argi >= argc) {
+        fprintf(stderr,
+                "libood_engine.so v%d.%d.%d — Runnable Out-of-Order Execution Engine\n"
+                "Usage:\n"
+                "  %s [--shell] [--verbose] [--pin] [--threads=N] [--fakecpu=N] [--fakegpu=N] [--gemm=fp32|dual_i8|i8|q4] [--version] [target_binary args...]\n",
+                OOD_VERSION_MAJOR, OOD_VERSION_MINOR, OOD_VERSION_PATCH,
+                argc > 0 ? argv[0] : "./libood_engine.so");
+        _exit(1);
+    }
+
+    if (direct_load) {
+        ood_engine_preinit();
+        ood_dispatch_universal(argc - argi, &argv[argi], envp, verbose_flag);
+    }
+
+    char self_path[PATH_MAX];
+    ssize_t n = readlink("/proc/self/exe", self_path, sizeof(self_path) - 1);
+    if (n <= 0) {
+        perror("libood_engine: readlink(/proc/self/exe)");
+        _exit(127);
+    }
+    self_path[n] = '\0';
+
+    const char *old_pre = getenv("LD_PRELOAD");
+    char new_pre[PATH_MAX * 2];
+    if (old_pre && old_pre[0] != '\0') {
+        snprintf(new_pre, sizeof(new_pre), "%s:%s", self_path, old_pre);
+    } else {
+        snprintf(new_pre, sizeof(new_pre), "%s", self_path);
+    }
+    setenv("LD_PRELOAD", new_pre, 1);
+
+    execvp(argv[argi], &argv[argi]);
+    perror("libood_engine: execvp");
+    _exit(127);
+}
+
+#if defined(__x86_64__)
+__attribute__((naked, noreturn))
+void ood_engine_entry(void) {
+    __asm__ __volatile__(
+        "movq (%rsp), %rdi\n\t"      /* argc */
+        "leaq 8(%rsp), %rsi\n\t"     /* argv */
+        "andq $-16, %rsp\n\t"        /* 16-byte stack alignment */
+        "call ood_engine_main\n\t"
+    );
+}
+#elif defined(__aarch64__)
+__asm__(
+    ".globl ood_engine_entry\n"
+    ".type ood_engine_entry, %function\n"
+    "ood_engine_entry:\n"
+    "  ldr x0, [sp]\n"
+    "  add x1, sp, #8\n"
+    "  mov x2, sp\n"
+    "  and x2, x2, #-16\n"
+    "  mov sp, x2\n"
+    "  bl  ood_engine_main\n"
+    ".size ood_engine_entry, .-ood_engine_entry\n"
+);
+#endif

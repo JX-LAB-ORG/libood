@@ -1,0 +1,786 @@
+/*
+ * libood v0.7.4 - ood_rob.h: Wide-Retire UDP-Style Macro-ROB + Adaptive Conflict Throttle
+ *
+ * "One Big CPU": Preserves 100% strict single-core sequential & lock semantics while executing
+ *  across up to 256 cores as clustered execution units.
+ *
+ *   Step 0 (Zero-Regression Adaptive Probe — 64 head ops):
+ *     - Core 0 executes [0, 64) directly in-place and measures ns/op.
+ *     - Sub-threshold micro-ops (< OOD_ROB_MIN_NS_PER_OP) stay on direct in-place path (~1.00x floor).
+ *
+ *   For each sliding UDP micro-epoch [e0, e1):
+ *     Phase 1 (Zero-Lock, Zero-Atomic, Zero-Copy Parallel Speculation):
+ *       - Architectural objects[] is strictly READ-ONLY during Phase 1.
+ *       - O(1) epoch reset via monotonic 32-bit `rob->gen++`.
+ *       - Each worker emits compact causal packets + 1024-bit Read/Write Bloom Filters (128B)
+ *         tracking external reads and writes.
+ *
+ *     Phase 2 (Wide Parallel Retire + Prefetched Post-Hoc Causal Reassembly):
+ *       - Wide Retire Fast-Path: Any contiguous worker prefix [0, wide_end) whose 1024-bit
+ *         Read/Write Bloom Filters prove zero cross-worker RAW and WAW overlap retires its
+ *         shadow writes IN PARALLEL across `wide_end` cores (zero locks, 100% [BIT-EXACT]).
+ *       - Remaining workers [wide_end, nt) reassemble in strict causal order with K=8 prefetch
+ *         and Bloom-filtered read-check bypass; true RAW conflicts replay non-speculatively.
+ *       - Adaptive Conflict Throttle: If an epoch hits >75% squash (pure RAW chain), the
+ *         remaining stream seamlessly serializes in-place (~1.00x zero-regression floor).
+ */
+#ifndef LIBOOD_OOD_ROB_H
+#define LIBOOD_OOD_ROB_H
+
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
+#include "ood_cpu.h"
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#ifndef OOD_ROB_MAX_WORKERS
+#define OOD_ROB_MAX_WORKERS 256u
+#endif
+#ifndef OOD_ROB_MAX_READS
+#define OOD_ROB_MAX_READS 8u
+#endif
+#ifndef OOD_ROB_MAX_WRITES
+#define OOD_ROB_MAX_WRITES 4u
+#endif
+#ifndef OOD_ROB_MAX_OBJ_BYTES
+#define OOD_ROB_MAX_OBJ_BYTES 64u
+#endif
+#ifndef OOD_ROB_SLICE_OPS
+#define OOD_ROB_SLICE_OPS 256u
+#endif
+#ifndef OOD_ROB_PROBE_OPS
+#define OOD_ROB_PROBE_OPS 64u
+#endif
+#ifndef OOD_ROB_MIN_NS_PER_OP
+#define OOD_ROB_MIN_NS_PER_OP 110u
+#endif
+
+#define OOD_ROB_BLOOM_WORDS 16u /* 1024-bit bloom filter (2 cachelines) */
+
+typedef struct {
+    uint32_t obj_id;
+    uint64_t seen_ver;
+} ood_rob_read_t;
+
+typedef struct {
+    uint32_t obj_id;
+    uint8_t  data[OOD_ROB_MAX_OBJ_BYTES];
+} ood_rob_write_t;
+
+typedef struct {
+    uint64_t        seq;
+    uint32_t        local_idx;
+    uint16_t        n_reads;
+    uint16_t        n_writes;
+    uint8_t         overflow;
+    ood_rob_read_t  reads[OOD_ROB_MAX_READS];
+    ood_rob_write_t writes[OOD_ROB_MAX_WRITES];
+} ood_rob_pkt_t;
+
+typedef struct {
+    uint64_t total_ops;
+    uint64_t committed_spec;
+    uint64_t squashes;
+    double   squash_rate;
+    uint8_t  bypassed_to_direct;
+} ood_rob_stats_t;
+
+typedef struct {
+    uint8_t       *local_state;   /* Thread-private forwarding values [num_objects * obj_stride] */
+    uint64_t      *local_ver;     /* Thread-private producer version per object */
+    uint32_t      *local_gen;     /* Generation tag for O(1) per-epoch reset */
+    ood_rob_pkt_t *pkts;          /* Contiguous private packet log */
+    size_t         pkt_cap;
+    size_t         pkt_count;
+    uint8_t        any_overflow;
+    _Alignas(64) uint64_t r_bloom[OOD_ROB_BLOOM_WORDS]; /* External reads in this epoch */
+    _Alignas(64) uint64_t w_bloom[OOD_ROB_BLOOM_WORDS]; /* All writes in this epoch */
+} ood_rob_worker_buf_t;
+
+typedef struct {
+    void                 *objects;      /* Architectural object array (read-only in Phase 1) */
+    size_t                obj_stride;   /* Bytes per object (<= OOD_ROB_MAX_OBJ_BYTES) */
+    uint32_t              num_objects;
+    uint32_t              gen;          /* Monotonic 32-bit epoch generation (O(1) reset) */
+
+    uint64_t             *causal_ver;   /* Live causal producer version per object */
+    ood_rob_worker_buf_t *wbufs;
+    uint32_t              wbuf_cap;
+} ood_rob_t;
+
+typedef struct {
+    ood_rob_t            *rob;
+    ood_rob_worker_buf_t *wbuf;         /* NULL during direct fast-path or Phase-2 replay */
+    ood_rob_pkt_t        *pkt;          /* Current packet being emitted (NULL when direct) */
+    uint64_t              epoch_base;   /* ((uint64_t)gen) << 32 */
+    uint64_t              prod_ver;     /* 0 in direct fast-path; non-zero in Phase-2 replay/spec */
+    uint32_t              gen;
+} ood_rob_ctx_t;
+
+typedef void (*ood_rob_op_fn)(uint64_t seq, ood_rob_ctx_t *ctx, void *user_arg);
+
+static inline uint64_t ood_rob_now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static inline void ood_rob_bloom_set(uint64_t bloom[OOD_ROB_BLOOM_WORDS], uint32_t id) {
+    uint32_t h = (id * 2654435761u) >> 22; /* 10-bit index [0..1023] */
+    bloom[h >> 6] |= (1ULL << (h & 63u));
+}
+
+static inline bool ood_rob_bloom_disjoint(const uint64_t a[OOD_ROB_BLOOM_WORDS],
+                                          const uint64_t b[OOD_ROB_BLOOM_WORDS]) {
+    uint64_t acc = 0;
+    for (uint32_t i = 0; i < OOD_ROB_BLOOM_WORDS; i++) {
+        acc |= (a[i] & b[i]);
+    }
+    return acc == 0;
+}
+
+static inline void ood_rob_bloom_or(uint64_t dst[OOD_ROB_BLOOM_WORDS],
+                                    const uint64_t src[OOD_ROB_BLOOM_WORDS]) {
+    for (uint32_t i = 0; i < OOD_ROB_BLOOM_WORDS; i++) {
+        dst[i] |= src[i];
+    }
+}
+
+static inline int ood_rob_init(ood_rob_t *rob, void *objects, size_t obj_stride, uint32_t num_objects) {
+    if (!rob || !objects || obj_stride == 0 || obj_stride > OOD_ROB_MAX_OBJ_BYTES || num_objects == 0) {
+        return -1;
+    }
+    memset(rob, 0, sizeof(*rob));
+    rob->objects     = objects;
+    rob->obj_stride  = obj_stride;
+    rob->num_objects = num_objects;
+    rob->gen         = 0;
+    rob->causal_ver  = (uint64_t *)calloc(num_objects, sizeof(uint64_t));
+    if (!rob->causal_ver) return -1;
+    return 0;
+}
+
+static inline void ood_rob_destroy(ood_rob_t *rob) {
+    if (!rob) return;
+    free(rob->causal_ver);
+    for (uint32_t w = 0; w < rob->wbuf_cap; w++) {
+        free(rob->wbufs[w].local_state);
+        free(rob->wbufs[w].local_ver);
+        free(rob->wbufs[w].local_gen);
+        free(rob->wbufs[w].pkts);
+    }
+    free(rob->wbufs);
+    memset(rob, 0, sizeof(*rob));
+}
+
+static inline int ood_rob_ensure_worker_buf(ood_rob_t *rob, uint32_t wid, size_t need_pkts) {
+    if (wid >= rob->wbuf_cap) {
+        uint32_t new_cap = rob->wbuf_cap ? rob->wbuf_cap : 16u;
+        while (new_cap <= wid) new_cap <<= 1;
+        if (new_cap > OOD_ROB_MAX_WORKERS) new_cap = OOD_ROB_MAX_WORKERS;
+        ood_rob_worker_buf_t *nw = (ood_rob_worker_buf_t *)calloc(new_cap, sizeof(ood_rob_worker_buf_t));
+        if (!nw) return -1;
+        if (rob->wbufs) {
+            memcpy(nw, rob->wbufs, (size_t)rob->wbuf_cap * sizeof(ood_rob_worker_buf_t));
+            free(rob->wbufs);
+        }
+        rob->wbufs = nw;
+        rob->wbuf_cap = new_cap;
+    }
+    ood_rob_worker_buf_t *wb = &rob->wbufs[wid];
+    if (!wb->local_state) {
+        wb->local_state = (uint8_t *)malloc((size_t)rob->num_objects * rob->obj_stride);
+        wb->local_ver   = (uint64_t *)calloc(rob->num_objects, sizeof(uint64_t));
+        wb->local_gen   = (uint32_t *)calloc(rob->num_objects, sizeof(uint32_t));
+        if (!wb->local_state || !wb->local_ver || !wb->local_gen) return -1;
+    }
+    if (wb->pkt_cap < need_pkts) {
+        size_t new_cap = wb->pkt_cap ? wb->pkt_cap : 512u;
+        while (new_cap < need_pkts) new_cap <<= 1;
+        ood_rob_pkt_t *np = (ood_rob_pkt_t *)realloc(wb->pkts, new_cap * sizeof(ood_rob_pkt_t));
+        if (!np) return -1;
+        wb->pkts    = np;
+        wb->pkt_cap = new_cap;
+    }
+    return 0;
+}
+
+static inline uint64_t ood_rob_cver_get(const uint64_t *cver, uint32_t id, uint64_t epoch_base) {
+    uint64_t v = cver[id];
+    return ((v & 0xFFFFFFFF00000000ULL) == epoch_base) ? v : epoch_base;
+}
+
+/* ZERO-LOCK, ZERO-ATOMIC, ZERO-COPY read */
+static inline void ood_rob_read(ood_rob_ctx_t *ctx, uint32_t obj_id, void *out_dst) {
+    ood_rob_t *rob = ctx->rob;
+    size_t sz = rob->obj_stride;
+
+    if (!ctx->wbuf) {
+        memcpy(out_dst, (const uint8_t *)rob->objects + (size_t)obj_id * sz, sz);
+        return;
+    }
+
+    ood_rob_worker_buf_t *wb = ctx->wbuf;
+    uint64_t seen_ver;
+    if (wb->local_gen[obj_id] == ctx->gen) {
+        memcpy(out_dst, wb->local_state + (size_t)obj_id * sz, sz);
+        seen_ver = wb->local_ver[obj_id];
+    } else {
+        memcpy(out_dst, (const uint8_t *)rob->objects + (size_t)obj_id * sz, sz);
+        seen_ver = ctx->epoch_base;
+        ood_rob_bloom_set(wb->r_bloom, obj_id);
+    }
+
+    ood_rob_pkt_t *p = ctx->pkt;
+    for (uint16_t i = 0; i < p->n_reads; i++) {
+        if (p->reads[i].obj_id == obj_id) return;
+    }
+    if (p->n_reads < OOD_ROB_MAX_READS) {
+        p->reads[p->n_reads].obj_id   = obj_id;
+        p->reads[p->n_reads].seen_ver = seen_ver;
+        p->n_reads++;
+    } else {
+        p->overflow = 1;
+        wb->any_overflow = 1;
+    }
+}
+
+/* ZERO-LOCK, ZERO-ATOMIC write into private forwarding buffer + packet log */
+static inline void ood_rob_write(ood_rob_ctx_t *ctx, uint32_t obj_id, const void *src) {
+    ood_rob_t *rob = ctx->rob;
+    size_t sz = rob->obj_stride;
+
+    if (!ctx->wbuf) {
+        memcpy((uint8_t *)rob->objects + (size_t)obj_id * sz, src, sz);
+        if (ctx->prod_ver) rob->causal_ver[obj_id] = ctx->prod_ver;
+        return;
+    }
+
+    ood_rob_worker_buf_t *wb = ctx->wbuf;
+    memcpy(wb->local_state + (size_t)obj_id * sz, src, sz);
+    wb->local_gen[obj_id] = ctx->gen;
+    wb->local_ver[obj_id] = ctx->prod_ver;
+    ood_rob_bloom_set(wb->w_bloom, obj_id);
+
+    ood_rob_pkt_t *p = ctx->pkt;
+    for (uint16_t i = 0; i < p->n_writes; i++) {
+        if (p->writes[i].obj_id == obj_id) {
+            memcpy(p->writes[i].data, src, sz);
+            return;
+        }
+    }
+    if (p->n_writes < OOD_ROB_MAX_WRITES) {
+        p->writes[p->n_writes].obj_id = obj_id;
+        memcpy(p->writes[p->n_writes].data, src, sz);
+        p->n_writes++;
+    } else {
+        p->overflow = 1;
+        wb->any_overflow = 1;
+    }
+}
+
+typedef struct {
+    ood_rob_t     *rob;
+    uint64_t       epoch_start;
+    uint64_t       epoch_len;
+    uint32_t       nt;
+    uint32_t       gen;
+    uint64_t       epoch_base;
+    ood_rob_op_fn  op_fn;
+    void          *user_arg;
+} ood_rob_udp_ctx_t;
+
+static void ood_rob_udp_phase1_worker(uint32_t wid, size_t begin, size_t end, void *vctx) {
+    (void)begin; (void)end;
+    ood_rob_udp_ctx_t *uc = (ood_rob_udp_ctx_t *)vctx;
+    if (wid >= uc->nt) return;
+
+    ood_rob_worker_buf_t *wb = &uc->rob->wbufs[wid];
+    memset(wb->r_bloom, 0, sizeof(wb->r_bloom));
+    memset(wb->w_bloom, 0, sizeof(wb->w_bloom));
+    wb->any_overflow = 0;
+
+    uint64_t chunk = (uc->epoch_len + uc->nt - 1u) / uc->nt;
+    uint64_t rel0  = (uint64_t)wid * chunk;
+    uint64_t rel1  = rel0 + chunk;
+    if (rel0 >= uc->epoch_len) {
+        wb->pkt_count = 0;
+        return;
+    }
+    if (rel1 > uc->epoch_len) rel1 = uc->epoch_len;
+    wb->pkt_count = (size_t)(rel1 - rel0);
+
+    ood_rob_ctx_t ctx = {
+        .rob        = uc->rob,
+        .wbuf       = wb,
+        .pkt        = NULL,
+        .epoch_base = uc->epoch_base,
+        .prod_ver   = 0,
+        .gen        = uc->gen
+    };
+
+    for (uint64_t rel = rel0; rel < rel1; rel++) {
+        ood_rob_pkt_t *p = &wb->pkts[rel - rel0];
+        p->seq       = uc->epoch_start + rel;
+        p->local_idx = (uint32_t)rel;
+        p->n_reads   = 0;
+        p->n_writes  = 0;
+        p->overflow  = 0;
+        ctx.pkt      = p;
+        ctx.prod_ver = uc->epoch_base | (uint64_t)(rel + 1u);
+        uc->op_fn(p->seq, &ctx, uc->user_arg);
+    }
+}
+
+/* =========================================================================
+ * libood v0.8.0 - Persistent Big-CPU Wave + Multi-Component Parallel Causal Replay
+ *
+ *   1. Single Persistent Launch: all epochs execute inside ONE `ood_cpu_launch_persistent`
+ *      call coordinated by lock-free cache-line-aligned `ood_wave_sync` (zero per-epoch
+ *      threadpool dispatch/wakeup overhead).
+ *   2. Non-Contiguous Causal-Free Out-of-Order Parallel Retire (`par_mask`):
+ *      any worker causally disjoint from prior writes and prior deferred reads commits
+ *      concurrently regardless of program-order position.
+ *   3. Multi-Component Parallel Causal Replay (`comp_id`):
+ *      conflicting workers (`par_mask[w] == 0`) are clustered by 1024-bit Read|Write
+ *      Bloom-filter disjointness into independent causal connected components and
+ *      replayed IN PARALLEL across distinct cores (zero head-of-line stalling between
+ *      unrelated hot spots / lag machines).
+ *   4. Never-Degrade Elastic Big-OoO Window:
+ *      shrinks speculative window on >50% conflict bursts and rebounds on <25%, never
+ *      falling back to single-core serialization for the remainder of the stream.
+ * ========================================================================= */
+typedef struct {
+    ood_rob_t     *rob;
+    uint64_t       total_ops;
+    uint64_t       epoch_win;
+    uint64_t       min_win;
+    uint32_t       nt;
+    ood_rob_op_fn  op_fn;
+    void          *user_arg;
+
+    /* Dynamic per-epoch state (written by slot 0 between wave syncs) */
+    uint64_t       e0;
+    uint64_t       elen;
+    uint64_t       cur_win;
+    uint64_t       epoch_base;
+    uint32_t       gen;
+    uint32_t       n_comps;
+    uint8_t        done;
+
+    uint8_t        par_mask[OOD_ROB_MAX_WORKERS];
+    int32_t        comp_id[OOD_ROB_MAX_WORKERS]; /* -1 if par_mask==1, else [0..n_comps-1] */
+
+    /* Per-slot accumulators (cache-line padded to avoid false sharing) */
+    struct {
+        _Alignas(64) uint64_t spec_ok;
+        uint64_t              squashes;
+        uint64_t              epoch_squashes;
+    } slot_stats[OOD_ROB_MAX_WORKERS];
+
+    ood_wave_t     wave;
+} ood_rob_persist_ctx_t;
+
+static void ood_rob_persistent_worker(uint32_t wid, uint32_t nslots, void *vctx) {
+    ood_rob_persist_ctx_t *pc = (ood_rob_persist_ctx_t *)vctx;
+    if (wid >= pc->nt) return;
+    (void)nslots;
+
+    ood_rob_t *rob = pc->rob;
+    const size_t sz = rob->obj_stride;
+    uint8_t *objs   = (uint8_t *)rob->objects;
+    uint64_t *cver  = rob->causal_ver;
+    const uint32_t nt = pc->nt;
+    uint32_t sense = 0;
+
+    pc->slot_stats[wid].spec_ok  = 0;
+    pc->slot_stats[wid].squashes = 0;
+
+    while (!pc->done) {
+        const uint64_t e0         = pc->e0;
+        const uint64_t elen       = pc->elen;
+        const uint64_t epoch_base = pc->epoch_base;
+        const uint32_t gen        = pc->gen;
+
+        /* --- Phase 1: Zero-Lock, Zero-Atomic Parallel Speculation --- */
+        ood_rob_udp_ctx_t uc = {
+            .rob = rob, .epoch_start = e0, .epoch_len = elen, .nt = nt,
+            .gen = gen, .epoch_base = epoch_base, .op_fn = pc->op_fn, .user_arg = pc->user_arg
+        };
+        ood_rob_udp_phase1_worker(wid, 0, 0, &uc);
+        ood_wave_sync(&pc->wave, &sense);
+
+        /* --- Phase 2 Prep (Slot 0): Causal-Free Set + Disjoint Conflict Component Clustering --- */
+        if (wid == 0u) {
+            uint64_t all_prev_w[OOD_ROB_BLOOM_WORDS];
+            uint64_t deferred_r[OOD_ROB_BLOOM_WORDS];
+            memset(all_prev_w, 0, sizeof(all_prev_w));
+            memset(deferred_r, 0, sizeof(deferred_r));
+            bool seen_overflow = false;
+
+            /* Temporary connected-component RW bloom sets (max OOD_ROB_MAX_WORKERS, stack-safe for <=32 or static-sized) */
+            uint64_t comp_rw[OOD_ROB_MAX_WORKERS][OOD_ROB_BLOOM_WORDS];
+            uint32_t comp_count = 0u;
+            bool force_single_comp = false;
+
+            for (uint32_t w = 0u; w < nt; w++) {
+                ood_rob_worker_buf_t *wb = &rob->wbufs[w];
+                if (wb->pkt_count == 0) {
+                    pc->par_mask[w] = 1u;
+                    pc->comp_id[w]  = -1;
+                    continue;
+                }
+                if (!seen_overflow && !wb->any_overflow &&
+                    ood_rob_bloom_disjoint(all_prev_w, wb->r_bloom) &&
+                    ood_rob_bloom_disjoint(all_prev_w, wb->w_bloom) &&
+                    ood_rob_bloom_disjoint(deferred_r, wb->w_bloom)) {
+                    pc->par_mask[w] = 1u;
+                    pc->comp_id[w]  = -1;
+                } else {
+                    pc->par_mask[w] = 0u;
+                    ood_rob_bloom_or(deferred_r, wb->r_bloom);
+                    if (wb->any_overflow) {
+                        seen_overflow = true;
+                        force_single_comp = true;
+                    }
+
+                    /* Cluster deferred worker into disjoint causal connected component */
+                    uint64_t my_rw[OOD_ROB_BLOOM_WORDS];
+                    for (uint32_t b = 0u; b < OOD_ROB_BLOOM_WORDS; b++) {
+                        my_rw[b] = wb->r_bloom[b] | wb->w_bloom[b];
+                    }
+
+                    if (force_single_comp) {
+                        if (comp_count == 0u) {
+                            memcpy(comp_rw[0], my_rw, sizeof(my_rw));
+                            comp_count = 1u;
+                        } else {
+                            ood_rob_bloom_or(comp_rw[0], my_rw);
+                            for (uint32_t u = 0u; u < w; u++) {
+                                if (pc->comp_id[u] > 0) pc->comp_id[u] = 0;
+                            }
+                            for (uint32_t c = 1u; c < comp_count; c++) {
+                                ood_rob_bloom_or(comp_rw[0], comp_rw[c]);
+                            }
+                            comp_count = 1u;
+                        }
+                        pc->comp_id[w] = 0;
+                    } else {
+                        int32_t target_c = -1;
+                        for (uint32_t c = 0u; c < comp_count; c++) {
+                            if (!ood_rob_bloom_disjoint(comp_rw[c], my_rw)) {
+                                if (target_c < 0) {
+                                    target_c = (int32_t)c;
+                                    ood_rob_bloom_or(comp_rw[c], my_rw);
+                                } else {
+                                    /* Merge component c into target_c */
+                                    ood_rob_bloom_or(comp_rw[target_c], comp_rw[c]);
+                                    for (uint32_t u = 0u; u < w; u++) {
+                                        if (pc->comp_id[u] == (int32_t)c) pc->comp_id[u] = target_c;
+                                    }
+                                    memset(comp_rw[c], 0, sizeof(comp_rw[c]));
+                                }
+                            }
+                        }
+                        if (target_c < 0) {
+                            target_c = (int32_t)comp_count;
+                            memcpy(comp_rw[comp_count], my_rw, sizeof(my_rw));
+                            comp_count++;
+                        }
+                        pc->comp_id[w] = target_c;
+                    }
+                }
+                ood_rob_bloom_or(all_prev_w, wb->w_bloom);
+            }
+
+            /* Compact non-empty component IDs to [0..n_comps-1] */
+            int32_t remap[OOD_ROB_MAX_WORKERS];
+            for (uint32_t c = 0u; c < comp_count; c++) remap[c] = -1;
+            uint32_t dense_comps = 0u;
+            for (uint32_t w = 0u; w < nt; w++) {
+                int32_t cid = pc->comp_id[w];
+                if (cid >= 0) {
+                    if (remap[cid] < 0) remap[cid] = (int32_t)(dense_comps++);
+                    pc->comp_id[w] = remap[cid];
+                }
+            }
+            pc->n_comps = dense_comps;
+        }
+        ood_wave_sync(&pc->wave, &sense);
+
+        /* --- Phase 2a: All Causal-Free Workers Commit Concurrently in Place --- */
+        pc->slot_stats[wid].epoch_squashes = 0;
+        if (pc->par_mask[wid]) {
+            ood_rob_worker_buf_t *wb = &rob->wbufs[wid];
+            ood_rob_pkt_t *pkts = wb->pkts;
+            size_t cnt = wb->pkt_count;
+            for (size_t i = 0; i < cnt; i++) {
+                if (i + 8u < cnt && pkts[i + 8u].n_writes > 0) {
+                    uint32_t pid = pkts[i + 8u].writes[0].obj_id;
+                    __builtin_prefetch(objs + (size_t)pid * sz, 1, 3);
+                    __builtin_prefetch(&cver[pid], 1, 3);
+                }
+                ood_rob_pkt_t *p = &pkts[i];
+                uint64_t pver = epoch_base | (uint64_t)(p->local_idx + 1u);
+                for (uint16_t wr = 0; wr < p->n_writes; wr++) {
+                    uint32_t id = p->writes[wr].obj_id;
+                    memcpy(objs + (size_t)id * sz, p->writes[wr].data, sz);
+                    cver[id] = pver;
+                }
+            }
+            pc->slot_stats[wid].spec_ok += cnt;
+        }
+        ood_wave_sync(&pc->wave, &sense);
+
+        /* --- Phase 2b: Independent Causal Conflict Components Replay IN PARALLEL --- */
+        if (wid < pc->n_comps) {
+            uint64_t local_sq = 0;
+            uint64_t local_ok = 0;
+            ood_rob_ctx_t replay_ctx = {
+                .rob = rob, .wbuf = NULL, .pkt = NULL,
+                .epoch_base = epoch_base, .prod_ver = 0, .gen = gen
+            };
+            for (uint32_t w = 0u; w < nt; w++) {
+                if (pc->comp_id[w] != (int32_t)wid) continue;
+                ood_rob_worker_buf_t *wb = &rob->wbufs[w];
+                ood_rob_pkt_t *pkts = wb->pkts;
+                size_t cnt = wb->pkt_count;
+                for (size_t i = 0; i < cnt; i++) {
+                    if (i + 8u < cnt && pkts[i + 8u].n_reads > 0) {
+                        uint32_t rid = pkts[i + 8u].reads[0].obj_id;
+                        __builtin_prefetch(&cver[rid], 0, 3);
+                    }
+                    ood_rob_pkt_t *p = &pkts[i];
+                    bool conflict = (p->overflow != 0);
+                    if (!conflict) {
+                        for (uint16_t r = 0; r < p->n_reads; r++) {
+                            if (ood_rob_cver_get(cver, p->reads[r].obj_id, epoch_base) != p->reads[r].seen_ver) {
+                                conflict = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!conflict) {
+                        uint64_t pver = epoch_base | (uint64_t)(p->local_idx + 1u);
+                        for (uint16_t wr = 0; wr < p->n_writes; wr++) {
+                            uint32_t id = p->writes[wr].obj_id;
+                            memcpy(objs + (size_t)id * sz, p->writes[wr].data, sz);
+                            cver[id] = pver;
+                        }
+                        local_ok++;
+                    } else {
+                        replay_ctx.prod_ver = epoch_base | (1ULL << 31) | (uint64_t)(p->local_idx + 1u);
+                        pc->op_fn(p->seq, &replay_ctx, pc->user_arg);
+                        local_sq++;
+                    }
+                }
+            }
+            pc->slot_stats[wid].spec_ok        += local_ok;
+            pc->slot_stats[wid].squashes       += local_sq;
+            pc->slot_stats[wid].epoch_squashes  = local_sq;
+        }
+        ood_wave_sync(&pc->wave, &sense);
+
+        /* --- Advance Epoch & Never-Degrade Elastic Window (Slot 0) --- */
+        if (wid == 0u) {
+            uint64_t epoch_sq = 0;
+            for (uint32_t c = 0u; c < pc->n_comps; c++) {
+                epoch_sq += pc->slot_stats[c].epoch_squashes;
+            }
+            if (epoch_sq * 2u > elen) {
+                uint64_t nw = pc->cur_win >> 1;
+                pc->cur_win = (nw >= pc->min_win) ? nw : pc->min_win;
+            } else if (epoch_sq * 4u < elen && pc->cur_win < pc->epoch_win) {
+                uint64_t nw = pc->cur_win << 1;
+                pc->cur_win = (nw <= pc->epoch_win) ? nw : pc->epoch_win;
+            }
+
+            pc->e0 += elen;
+            if (pc->e0 >= pc->total_ops) {
+                pc->done = 1u;
+            } else {
+                uint64_t rem = pc->total_ops - pc->e0;
+                pc->elen = (rem > pc->cur_win) ? pc->cur_win : rem;
+                rob->gen++;
+                if (rob->gen == 0) {
+                    memset(rob->causal_ver, 0, (size_t)rob->num_objects * sizeof(uint64_t));
+                    for (uint32_t w = 0; w < nt; w++) {
+                        memset(rob->wbufs[w].local_gen, 0, (size_t)rob->num_objects * sizeof(uint32_t));
+                    }
+                    rob->gen = 1;
+                }
+                pc->gen        = rob->gen;
+                pc->epoch_base = ((uint64_t)rob->gen) << 32;
+            }
+        }
+        ood_wave_sync(&pc->wave, &sense);
+    }
+}
+
+/* Execute sequential stream [0, total_ops) via Persistent Big-CPU Wave Causal Macro-ROB */
+static inline void ood_rob_execute(ood_cpu_pool_t *pool, ood_rob_t *rob, uint64_t total_ops,
+                                   ood_rob_op_fn op_fn, void *user_arg, ood_rob_stats_t *out_stats) {
+    if (total_ops == 0) return;
+    uint32_t nt = ood_cpu_num_threads(pool);
+    if (nt > OOD_ROB_MAX_WORKERS) nt = OOD_ROB_MAX_WORKERS;
+
+    ood_rob_ctx_t dctx = {
+        .rob = rob, .wbuf = NULL, .pkt = NULL,
+        .epoch_base = 0, .prod_ver = 0, .gen = 0
+    };
+
+    if (nt <= 1 || total_ops <= (uint64_t)OOD_ROB_PROBE_OPS * 2u) {
+        for (uint64_t seq = 0; seq < total_ops; seq++) {
+            op_fn(seq, &dctx, user_arg);
+        }
+        if (out_stats) {
+            out_stats->total_ops          = total_ops;
+            out_stats->committed_spec     = total_ops;
+            out_stats->squashes           = 0;
+            out_stats->squash_rate        = 0.0;
+            out_stats->bypassed_to_direct = 1;
+        }
+        return;
+    }
+
+    /* Zero-Regression Adaptive Probe for sub-threshold micro-ops (< OOD_ROB_MIN_NS_PER_OP) */
+    uint64_t t_probe0 = ood_rob_now_ns();
+    for (uint64_t seq = 0; seq < OOD_ROB_PROBE_OPS; seq++) {
+        op_fn(seq, &dctx, user_arg);
+    }
+    uint64_t probe_ns = ood_rob_now_ns() - t_probe0;
+    if (probe_ns < (uint64_t)OOD_ROB_PROBE_OPS * (uint64_t)OOD_ROB_MIN_NS_PER_OP) {
+        for (uint64_t seq = OOD_ROB_PROBE_OPS; seq < total_ops; seq++) {
+            op_fn(seq, &dctx, user_arg);
+        }
+        if (out_stats) {
+            out_stats->total_ops          = total_ops;
+            out_stats->committed_spec     = total_ops;
+            out_stats->squashes           = 0;
+            out_stats->squash_rate        = 0.0;
+            out_stats->bypassed_to_direct = 1;
+        }
+        return;
+    }
+
+    uint64_t epoch_win = (uint64_t)nt * (uint64_t)OOD_ROB_SLICE_OPS;
+    if (epoch_win > 4096u) epoch_win = 4096u;
+    uint64_t min_win = (uint64_t)nt * 64u;
+    if (min_win > epoch_win) min_win = epoch_win;
+    size_t max_slice = (size_t)((epoch_win + nt - 1u) / nt) + 1u;
+
+    for (uint32_t w = 0; w < nt; w++) {
+        if (ood_rob_ensure_worker_buf(rob, w, max_slice) != 0) return;
+    }
+
+    ood_rob_persist_ctx_t *pc = (ood_rob_persist_ctx_t *)calloc(1, sizeof(ood_rob_persist_ctx_t));
+    if (!pc) return;
+
+    rob->gen++;
+    if (rob->gen == 0) {
+        memset(rob->causal_ver, 0, (size_t)rob->num_objects * sizeof(uint64_t));
+        for (uint32_t w = 0; w < nt; w++) {
+            memset(rob->wbufs[w].local_gen, 0, (size_t)rob->num_objects * sizeof(uint32_t));
+        }
+        rob->gen = 1;
+    }
+
+    pc->rob        = rob;
+    pc->total_ops  = total_ops;
+    pc->epoch_win  = epoch_win;
+    pc->min_win    = min_win;
+    pc->nt         = nt;
+    pc->op_fn      = op_fn;
+    pc->user_arg   = user_arg;
+    pc->e0         = OOD_ROB_PROBE_OPS;
+    pc->cur_win    = epoch_win;
+    uint64_t rem0  = total_ops - pc->e0;
+    pc->elen       = (rem0 > epoch_win) ? epoch_win : rem0;
+    pc->gen        = rob->gen;
+    pc->epoch_base = ((uint64_t)rob->gen) << 32;
+    pc->done       = (pc->e0 >= total_ops) ? 1u : 0u;
+    ood_wave_init(&pc->wave, nt);
+
+    /* SINGLE Persistent Big-CPU Launch for the entire sequential stream! */
+    ood_cpu_launch_persistent(pool, ood_rob_persistent_worker, pc);
+
+    uint64_t spec_ok  = OOD_ROB_PROBE_OPS;
+    uint64_t squashes = 0;
+    for (uint32_t w = 0; w < nt; w++) {
+        spec_ok  += pc->slot_stats[w].spec_ok;
+        squashes += pc->slot_stats[w].squashes;
+    }
+    free(pc);
+
+    if (out_stats) {
+        out_stats->total_ops          = total_ops;
+        out_stats->committed_spec     = spec_ok;
+        out_stats->squashes           = squashes;
+        out_stats->squash_rate        = (total_ops > 0) ? (100.0 * (double)squashes / (double)total_ops) : 0.0;
+        out_stats->bypassed_to_direct = 0;
+    }
+}
+
+/* =========================================================================
+ * v0.9.0 Static-Proof Zero-Squash Fast Path (for voxc .note.voxc OOD_HINT_DISJOINT)
+ * When proof_flags includes OOD_HINT_DISJOINT (bit 0), the compiler's 3D voxel
+ * proof guarantees disjoint writes/no data races across [0, total_ops).
+ * Bypass Phase 1 speculation buffering, 1024-bit Bloom checks, and Phase 2 replay:
+ * execute directly across Big-CPU workers with zero squashes and zero copy overhead.
+ * ========================================================================= */
+#ifndef OOD_HINT_DISJOINT
+#define OOD_HINT_DISJOINT (1ULL << 0)
+#endif
+
+typedef struct {
+    ood_rob_t     *rob;
+    ood_rob_op_fn  op_fn;
+    void          *user_arg;
+} ood_rob_disjoint_ctx_t;
+
+static void ood_rob_disjoint_range_worker(uint32_t wid, size_t begin, size_t end, void *vctx) {
+    (void)wid;
+    ood_rob_disjoint_ctx_t *dc = (ood_rob_disjoint_ctx_t *)vctx;
+    ood_rob_ctx_t direct = {
+        .rob = dc->rob, .wbuf = NULL, .pkt = NULL,
+        .epoch_base = 0, .prod_ver = 0, .gen = 0
+    };
+    for (uint64_t seq = begin; seq < end; seq++) {
+        dc->op_fn(seq, &direct, dc->user_arg);
+    }
+}
+
+static inline void ood_rob_execute_with_hints(ood_cpu_pool_t *pool, ood_rob_t *rob, uint64_t total_ops,
+                                              ood_rob_op_fn op_fn, void *user_arg,
+                                              uint64_t proof_flags, ood_rob_stats_t *out_stats) {
+    if (total_ops == 0) return;
+    if ((proof_flags & OOD_HINT_DISJOINT) != 0ULL && ood_cpu_num_threads(pool) > 1u) {
+        ood_rob_disjoint_ctx_t dc = { .rob = rob, .op_fn = op_fn, .user_arg = user_arg };
+        ood_dispatch_opts_t opts = { .policy = OOD_POLICY_STATIC, .grain_size = 64, .expected_skew = 0 };
+        ood_cpu_parallel_for(pool, (size_t)total_ops, &opts, ood_rob_disjoint_range_worker, &dc);
+        if (out_stats) {
+            out_stats->total_ops          = total_ops;
+            out_stats->committed_spec     = total_ops;
+            out_stats->squashes           = 0;
+            out_stats->squash_rate        = 0.0;
+            out_stats->bypassed_to_direct = 2; /* 2 = Static-Proof Zero-Squash Parallel Fast Path */
+        }
+        return;
+    }
+    ood_rob_execute(pool, rob, total_ops, op_fn, user_arg, out_stats);
+}
+
+#ifdef __cplusplus
+}
+#endif
+#endif /* LIBOOD_OOD_ROB_H */
