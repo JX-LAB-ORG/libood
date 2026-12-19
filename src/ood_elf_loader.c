@@ -45,6 +45,7 @@ extern ood_cpu_pool_t *ood_engine_shared_pool(void);
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/auxv.h>
 
 extern char **environ;
 extern struct r_debug _r_debug;
@@ -1474,16 +1475,19 @@ static bool ood_is_safe_dynamic_elf64(const char *path) {
     }
 
     bool has_interp = false;
+    bool has_load   = false;
     Elf64_Phdr phs[64];
     size_t ph_sz = (size_t)eh.e_phnum * sizeof(Elf64_Phdr);
     if (eh.e_phentsize == sizeof(Elf64_Phdr) &&
         pread(fd, phs, ph_sz, (off_t)eh.e_phoff) == (ssize_t)ph_sz) {
         for (uint16_t i = 0; i < eh.e_phnum; i++) {
-            if (phs[i].p_type == PT_INTERP) { has_interp = true; break; }
+            if (phs[i].p_type == PT_INTERP) has_interp = true;
+            else if (phs[i].p_type == PT_LOAD) has_load = true;
         }
     }
     close(fd);
-    return has_interp;
+    /* Wrap all safe ELF64 executables: dynamic, static-PIE, static libc/Go/Rust, and zero-libc AT_OOD_ABI */
+    return has_interp || has_load;
 }
 
 static bool ood_parse_shebang(const char *path, char *interp, size_t icap, char *opt, size_t ocap) {
@@ -1558,10 +1562,16 @@ static int ood_build_wrapped_argv(const char *target_path, char *const orig_argv
     out_argv[k++] = g_engine_self_path;
     if (g_loader_verbose) out_argv[k++] = (char *)"--verbose";
     if (g_loader_pin_smt) out_argv[k++] = (char *)"--pin";
+    else out_argv[k++] = (char *)"--no-pin";
     static char fc_flag[32];
     static char fg_flag[32];
+    static char th_flag[32];
     if (g_fakecpu_n > 0) { snprintf(fc_flag, sizeof(fc_flag), "--fakecpu=%u", g_fakecpu_n); out_argv[k++] = fc_flag; }
     if (g_fakegpu_n > 0) { snprintf(fg_flag, sizeof(fg_flag), "--fakegpu=%u", g_fakegpu_n); out_argv[k++] = fg_flag; }
+    const char *env_th = getenv("OOD_ENGINE_THREADS");
+    if (env_th && env_th[0]) { snprintf(th_flag, sizeof(th_flag), "--threads=%s", env_th); out_argv[k++] = th_flag; }
+    const char *env_vk = getenv("OOD_VK_SANDBOX");
+    if (env_vk && env_vk[0] == '1') out_argv[k++] = (char *)"--vk";
     if (g_gemm_mode == 1) out_argv[k++] = (char *)"--gemm=dual_i8";
     else if (g_gemm_mode == 2) out_argv[k++] = (char *)"--gemm=i8";
     else if (g_gemm_mode == 3) out_argv[k++] = (char *)"--gemm=q4";
@@ -2141,16 +2151,26 @@ static int ood_map_elf_image(const char *path, ood_loaded_elf_t *out, bool scan_
         free(phdrs); close(fd); return -1;
     }
 
+#ifdef MAP_FIXED_NOREPLACE
+    int fixed_flag = MAP_FIXED_NOREPLACE;
+#else
+    int fixed_flag = MAP_FIXED;
+#endif
+    uintptr_t load_bias = 0;
+    void *base_mem = NULL;
     size_t total_span = (size_t)(max_va - min_va);
-    void *hint = (ehdr.e_type == ET_EXEC) ? (void *)(uintptr_t)min_va : NULL;
-    int map_flags = MAP_PRIVATE | MAP_ANONYMOUS | ((ehdr.e_type == ET_EXEC) ? MAP_FIXED : 0);
-    void *base_mem = mmap(hint, total_span, PROT_NONE, map_flags, -1, 0);
-    if (base_mem == MAP_FAILED) {
-        perror("ood_elf_loader: mmap reservation");
-        free(phdrs); close(fd); return -1;
+    if (ehdr.e_type == ET_DYN) {
+        base_mem = mmap(NULL, total_span, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (base_mem == MAP_FAILED) {
+            perror("ood_elf_loader: mmap reservation");
+            free(phdrs); close(fd); return -1;
+        }
+        load_bias = (uintptr_t)base_mem - (uintptr_t)min_va;
     }
 
-    uintptr_t load_bias = (ehdr.e_type == ET_DYN) ? ((uintptr_t)base_mem - (uintptr_t)min_va) : 0;
+    uint64_t mapped_lo[64];
+    uint64_t mapped_hi[64];
+    size_t   mapped_cnt = 0;
 
     uintptr_t phdr_in_mem = 0;
     for (uint16_t i = 0; i < ehdr.e_phnum; i++) {
@@ -2161,10 +2181,64 @@ static int ood_map_elf_image(const char *path, ood_loaded_elf_t *out, bool scan_
         size_t   seg_map_sz = (size_t)(seg_va_hi - seg_va_lo);
         void    *seg_addr   = (void *)(load_bias + (uintptr_t)seg_va_lo);
 
-        if (mmap(seg_addr, seg_map_sz, PROT_READ | PROT_WRITE,
-                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) {
-            perror("ood_elf_loader: mmap segment");
-            free(phdrs); close(fd); return -1;
+        if (ehdr.e_type == ET_EXEC) {
+            /* Map each PT_LOAD segment independently without reserving sparse gaps */
+            uint64_t cur = seg_va_lo;
+            while (cur < seg_va_hi) {
+                uint64_t next_end = seg_va_hi;
+                bool already_mapped = false;
+                for (size_t m = 0; m < mapped_cnt; m++) {
+                    if (cur >= mapped_lo[m] && cur < mapped_hi[m]) {
+                        cur = mapped_hi[m];
+                        already_mapped = true;
+                        break;
+                    }
+                    if (mapped_lo[m] > cur && mapped_lo[m] < next_end) {
+                        next_end = mapped_lo[m];
+                    }
+                }
+                if (already_mapped) continue;
+                size_t chunk_sz = (size_t)(next_end - cur);
+                void *chunk_addr = (void *)(uintptr_t)cur;
+                if (mmap(chunk_addr, chunk_sz, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS | fixed_flag, -1, 0) == MAP_FAILED) {
+                    perror("ood_elf_loader: mmap ET_EXEC segment");
+                    for (size_t m = 0; m < mapped_cnt; m++) {
+                        (void)munmap((void *)(uintptr_t)mapped_lo[m], (size_t)(mapped_hi[m] - mapped_lo[m]));
+                    }
+                    free(phdrs); close(fd); return -1;
+                }
+#ifdef MADV_HUGEPAGE
+                if (chunk_sz >= (2u * 1024u * 1024u)) {
+                    (void)madvise(chunk_addr, chunk_sz, MADV_HUGEPAGE);
+                }
+#endif
+                if (mapped_cnt < 64) {
+                    mapped_lo[mapped_cnt] = cur;
+                    mapped_hi[mapped_cnt] = next_end;
+                    mapped_cnt++;
+                }
+                cur = next_end;
+            }
+            if (mprotect(seg_addr, seg_map_sz, PROT_READ | PROT_WRITE) != 0) {
+                perror("ood_elf_loader: mprotect ET_EXEC segment RW");
+                for (size_t m = 0; m < mapped_cnt; m++) {
+                    (void)munmap((void *)(uintptr_t)mapped_lo[m], (size_t)(mapped_hi[m] - mapped_lo[m]));
+                }
+                free(phdrs); close(fd); return -1;
+            }
+        } else {
+            if (mmap(seg_addr, seg_map_sz, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) {
+                perror("ood_elf_loader: mmap segment");
+                (void)munmap(base_mem, total_span);
+                free(phdrs); close(fd); return -1;
+            }
+#ifdef MADV_HUGEPAGE
+            if (seg_map_sz >= (2u * 1024u * 1024u)) {
+                (void)madvise(seg_addr, seg_map_sz, MADV_HUGEPAGE);
+            }
+#endif
         }
 
         if (phdrs[i].p_filesz > 0) {
@@ -2589,24 +2663,36 @@ void __attribute__((noreturn)) ood_elf_load_and_jump(int target_argc, char **tar
     for (int i = 0; i < 16; i++) rand_ptr[i] = (uint8_t)(0xA5u ^ (i * 37u) ^ (unsigned)getpid());
     sp = (uint8_t *)((uintptr_t)rand_ptr & ~15ull);
 
-    Elf64_auxv_t auxv[] = {
-        { AT_PHDR,   { .a_val = g_active_target.phdr_addr } },
-        { AT_PHENT,  { .a_val = g_active_target.phent } },
-        { AT_PHNUM,  { .a_val = g_active_target.phnum } },
-        { AT_PAGESZ, { .a_val = PAGE_SIZE_U64 } },
-        { AT_BASE,   { .a_val = at_base } },
-        { AT_FLAGS,  { .a_val = 0 } },
-        { AT_ENTRY,  { .a_val = at_entry } },
-        { AT_UID,    { .a_val = (uint64_t)getuid() } },
-        { AT_EUID,   { .a_val = (uint64_t)geteuid() } },
-        { AT_GID,    { .a_val = (uint64_t)getgid() } },
-        { AT_EGID,   { .a_val = (uint64_t)getegid() } },
-        { AT_RANDOM, { .a_val = (uint64_t)(uintptr_t)rand_ptr } },
-        { AT_EXECFN,  { .a_val = (uint64_t)(uintptr_t)g_target_realpath } },
-        { AT_OOD_ABI, { .a_val = (uint64_t)(uintptr_t)ood_get_abi_v1() } },
-        { AT_NULL,    { .a_val = 0 } }
-    };
-    size_t n_auxv = sizeof(auxv) / sizeof(auxv[0]);
+    unsigned long host_hwcap  = getauxval(AT_HWCAP);
+    unsigned long host_hwcap2 = getauxval(AT_HWCAP2);
+    unsigned long host_clktck = getauxval(AT_CLKTCK);
+    if (host_clktck == 0) host_clktck = 100;
+    unsigned long host_vdso   = getauxval(AT_SYSINFO_EHDR);
+
+    Elf64_auxv_t auxv[20];
+    size_t n_auxv = 0;
+    auxv[n_auxv++] = (Elf64_auxv_t){ AT_PHDR,   { .a_val = g_active_target.phdr_addr } };
+    auxv[n_auxv++] = (Elf64_auxv_t){ AT_PHENT,  { .a_val = g_active_target.phent } };
+    auxv[n_auxv++] = (Elf64_auxv_t){ AT_PHNUM,  { .a_val = g_active_target.phnum } };
+    auxv[n_auxv++] = (Elf64_auxv_t){ AT_PAGESZ, { .a_val = PAGE_SIZE_U64 } };
+    auxv[n_auxv++] = (Elf64_auxv_t){ AT_BASE,   { .a_val = at_base } };
+    auxv[n_auxv++] = (Elf64_auxv_t){ AT_FLAGS,  { .a_val = 0 } };
+    auxv[n_auxv++] = (Elf64_auxv_t){ AT_ENTRY,  { .a_val = at_entry } };
+    auxv[n_auxv++] = (Elf64_auxv_t){ AT_UID,    { .a_val = (uint64_t)getuid() } };
+    auxv[n_auxv++] = (Elf64_auxv_t){ AT_EUID,   { .a_val = (uint64_t)geteuid() } };
+    auxv[n_auxv++] = (Elf64_auxv_t){ AT_GID,    { .a_val = (uint64_t)getgid() } };
+    auxv[n_auxv++] = (Elf64_auxv_t){ AT_EGID,   { .a_val = (uint64_t)getegid() } };
+    auxv[n_auxv++] = (Elf64_auxv_t){ AT_SECURE, { .a_val = 0 } };
+    auxv[n_auxv++] = (Elf64_auxv_t){ AT_CLKTCK, { .a_val = (uint64_t)host_clktck } };
+    auxv[n_auxv++] = (Elf64_auxv_t){ AT_HWCAP,  { .a_val = (uint64_t)host_hwcap } };
+    auxv[n_auxv++] = (Elf64_auxv_t){ AT_HWCAP2, { .a_val = (uint64_t)host_hwcap2 } };
+    if (host_vdso != 0) {
+        auxv[n_auxv++] = (Elf64_auxv_t){ AT_SYSINFO_EHDR, { .a_val = (uint64_t)host_vdso } };
+    }
+    auxv[n_auxv++] = (Elf64_auxv_t){ AT_RANDOM,  { .a_val = (uint64_t)(uintptr_t)rand_ptr } };
+    auxv[n_auxv++] = (Elf64_auxv_t){ AT_EXECFN,  { .a_val = (uint64_t)(uintptr_t)g_target_realpath } };
+    auxv[n_auxv++] = (Elf64_auxv_t){ AT_OOD_ABI, { .a_val = (uint64_t)(uintptr_t)ood_get_abi_v1() } };
+    auxv[n_auxv++] = (Elf64_auxv_t){ AT_NULL,    { .a_val = 0 } };
 
     size_t extra_env = (has_bind_now ? 0u : 1u) + (inject_ld_lib ? 1u : 0u);
     size_t total_qwords = 1u + (size_t)target_argc + 1u + (size_t)envc + extra_env + 1u + n_auxv * 2u;

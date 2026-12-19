@@ -658,6 +658,9 @@ static void __attribute__((used, noreturn)) ood_engine_main(int argc, char **arg
         } else if (strcmp(argv[argi], "--pin") == 0) {
             setenv("OOD_ENGINE_PIN", "1", 1);
             argi++;
+        } else if (strcmp(argv[argi], "--no-pin") == 0) {
+            setenv("OOD_ENGINE_PIN", "0", 1);
+            argi++;
         } else if (strcmp(argv[argi], "--fakecpu") == 0) {
             setenv("OOD_FAKE_CPU", "1", 1);
             argi++;
@@ -723,6 +726,10 @@ static void __attribute__((used, noreturn)) ood_engine_main(int argc, char **arg
         setenv("PS1", ps1, 1);
         setenv("OOD_ENGINE_SELF", self_path, 1);
         setenv("OOD_SHELL_ACTIVE", "1", 1);
+        /* Enable safe default optimizations in shell mode unless explicitly opted out */
+        if (!getenv("OOD_ENGINE_PIN")) {
+            setenv("OOD_ENGINE_PIN", "1", 1);
+        }
 
         const char *sh = "/bin/bash";
         if (access(sh, X_OK) != 0) {
@@ -746,7 +753,20 @@ static void __attribute__((used, noreturn)) ood_engine_main(int argc, char **arg
         sh_argv[sh_argc] = NULL;
 
         if (isatty(2) || verbose_flag) {
-            fprintf(stderr, "[libood_shell] active | prompt='libood-%s:/#' | loader=%s\n", uname, self_path);
+            const char *p_env = getenv("OOD_ENGINE_PIN");
+            const char *g_env = getenv("OOD_GEMM_MODE");
+            const char *t_env = getenv("OOD_ENGINE_THREADS");
+            const char *fc_env = getenv("OOD_FAKE_CPU");
+            const char *fg_env = getenv("OOD_FAKE_GPU");
+            fprintf(stderr,
+                    "[libood_shell] active | pin=%s | gemm=%s | threads=%s | fakecpu=%s | fakegpu=%s | AT_OOD_ABI=ON\n"
+                    "  prompt='libood-%s:/#' | loader=%s\n",
+                    (p_env && p_env[0] == '1') ? "ON" : "OFF",
+                    (g_env && g_env[0]) ? g_env : "fp32",
+                    (t_env && t_env[0]) ? t_env : "auto",
+                    (fc_env && fc_env[0]) ? fc_env : "0",
+                    (fg_env && fg_env[0]) ? fg_env : "0",
+                    uname, self_path);
             fflush(stderr);
         }
 
@@ -758,15 +778,16 @@ static void __attribute__((used, noreturn)) ood_engine_main(int argc, char **arg
         fprintf(stderr,
                 "libood_engine.so v%d.%d.%d — Runnable Out-of-Order Execution Engine\n"
                 "Usage:\n"
-                "  %s [--shell] [--verbose] [--pin] [--threads=N] [--fakecpu=N] [--fakegpu=N] [--gemm=fp32|dual_i8|i8|q4] [--version] [target_binary args...]\n",
+                "  %s [--shell] [--verbose] [--pin|--no-pin] [--threads=N] [--fakecpu=N] [--fakegpu=N] [--gemm=fp32|dual_i8|i8|q4] [--vk] [--version] [target_binary args...]\n",
                 OOD_VERSION_MAJOR, OOD_VERSION_MINOR, OOD_VERSION_PATCH,
                 argc > 0 ? argv[0] : "./libood_engine.so");
         _exit(1);
     }
 
     if (direct_load) {
+        (void)envp;
         ood_engine_preinit();
-        ood_dispatch_universal(argc - argi, &argv[argi], envp, verbose_flag);
+        ood_dispatch_universal(argc - argi, &argv[argi], environ, verbose_flag);
     }
 
     char self_path[PATH_MAX];
