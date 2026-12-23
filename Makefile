@@ -4,7 +4,7 @@ CFLAGS ?= -O3 -march=native -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -pthrea
 
 OBJS = src/ood_cpu.o src/ood_reduce.o src/ood_ssimd.o src/ood_hetero.o src/ood_gemm.o src/ood_abi.o
 HDRS = include/ood.h include/ood_cpu.h include/ood_smt.h include/ood_reduce.h \
-       include/ood_ssimd.h include/ood_bucket.h include/ood_gpu.h include/ood_hetero.h include/ood_gemm.h include/ood_tailpipe.h include/ood_rob.h include/ood_abi.h
+       include/ood_ssimd.h include/ood_bucket.h include/ood_gpu.h include/ood_hetero.h include/ood_gemm.h include/ood_tailpipe.h include/ood_rob.h include/ood_window.h include/ood_abi.h
 
 all: libood.a test
 

@@ -18,6 +18,7 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <spawn.h>
 #include <sys/syscall.h>
 
 #include <stdio.h>
@@ -627,13 +628,11 @@ static void ood_dispatch_universal(int target_argc, char **target_argv, char **e
         char out_path[64];
         snprintf(out_path, sizeof(out_path), "/proc/self/fd/%d", mfd);
 
-        pid_t pid = fork();
-        if (pid == 0) {
-            execl(voxc_bin, voxc_bin, "build-elf", target, out_path, (char *)NULL);
-            _exit(127);
-        }
+        char *spawn_argv[] = { voxc_bin, (char *)"build-elf", (char *)target, out_path, NULL };
+        pid_t pid = -1;
+        int sp_rc = posix_spawn(&pid, voxc_bin, NULL, NULL, spawn_argv, envp);
         int status = 0;
-        if (pid < 0 || waitpid(pid, &status, 0) < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        if (sp_rc != 0 || pid < 0 || waitpid(pid, &status, 0) < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
             fprintf(stderr, "[libood_driver] voxc build-elf failed for %s\n", target);
             close(mfd);
             _exit(127);

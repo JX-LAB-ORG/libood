@@ -202,6 +202,98 @@ static int test_outer_loop_comparison(ood_cpu_pool_t *pool) {
     return bit_exact ? 0 : 4;
 }
 
+
+/* =========================================================================
+ * Test 3: Shared-VM OOO Issue / In-Order Retire Window (ood_window_run)
+ *   - Verifies strict in-order commit (0, 1, ..., N-1) via non-commutative
+ *     order-dependent rolling hash chain, under skewed task durations.
+ *   - Compares directly against serial fork()+waitpid() outer loop.
+ * ========================================================================= */
+typedef struct {
+    uint64_t digest;
+} win_slot_res_t;
+
+typedef struct {
+    size_t   expected_idx;
+    int      order_ok;
+    uint64_t chain_hash;
+} win_commit_state_t;
+
+static uint64_t skewed_task_compute(size_t idx) {
+    /* Heavy skew: every 8th task is 8x heavier to stress out-of-order completion */
+    uint32_t iters = ((idx & 7u) == 0u) ? 24000u : 3000u;
+    uint64_t x = (uint64_t)idx * 6364136223846793005ULL + 1442695040888963407ULL;
+    for (uint32_t r = 0; r < iters; r++) {
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        x *= 2685821657736338717ULL;
+    }
+    return x;
+}
+
+static void win_exec_cb(uint32_t wid, size_t idx, void *slot_buf, void *vctx) {
+    (void)wid; (void)vctx;
+    win_slot_res_t *out = (win_slot_res_t *)slot_buf;
+    out->digest = skewed_task_compute(idx);
+}
+
+static void win_commit_cb(size_t idx, const void *slot_buf, void *vctx) {
+    win_commit_state_t *st = (win_commit_state_t *)vctx;
+    const win_slot_res_t *in = (const win_slot_res_t *)slot_buf;
+    if (idx != st->expected_idx) {
+        st->order_ok = 0;
+    }
+    st->expected_idx++;
+    /* Non-commutative order-dependent chain hash: any out-of-order commit fails bit-exact check */
+    st->chain_hash = (st->chain_hash * 1099511628211ULL) ^ in->digest ^ (uint64_t)idx;
+}
+
+static int test_shared_vm_window(ood_cpu_pool_t *pool) {
+    const size_t TASKS = 64;
+    uint64_t *shm_out = (uint64_t *)mmap(NULL, sizeof(uint64_t), PROT_READ | PROT_WRITE,
+                                         MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (shm_out == MAP_FAILED) return 1;
+
+    /* 1. Serial fork()+waitpid() outer loop baseline */
+    uint64_t ref_chain = 14695981039346656037ULL;
+    double t0 = now_ms();
+    for (size_t i = 0; i < TASKS; i++) {
+        pid_t pid = fork();
+        if (pid == 0) {
+            *shm_out = skewed_task_compute(i);
+            _exit(0);
+        }
+        int st = 0;
+        waitpid(pid, &st, 0);
+        if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) { munmap(shm_out, sizeof(uint64_t)); return 2; }
+        ref_chain = (ref_chain * 1099511628211ULL) ^ (*shm_out) ^ (uint64_t)i;
+    }
+    double ms_serial_fork = now_ms() - t0;
+    munmap(shm_out, sizeof(uint64_t));
+
+    /* 2. Shared-VM OOO Issue / In-Order Retire Window (zero fork, zero PT copy) */
+    win_commit_state_t cstate = {
+        .expected_idx = 0,
+        .order_ok     = 1,
+        .chain_hash   = 14695981039346656037ULL
+    };
+    ood_window_opts_t wopts = { .window_size = 32, .slot_bytes = sizeof(win_slot_res_t) };
+    double t1 = now_ms();
+    ood_status_t wst = ood_window_run(pool, TASKS, &wopts, win_exec_cb, win_commit_cb, &cstate);
+    double ms_window = now_ms() - t1;
+
+    int ok = (wst == OOD_OK && cstate.order_ok && cstate.expected_idx == TASKS && cstate.chain_hash == ref_chain);
+    printf("[Test 3: Shared-VM OOO Window vs Serial fork()+waitpid()] (%zu skewed tasks, threads=%u)\n",
+           TASKS, ood_cpu_num_threads(pool));
+    printf("  Serial fork()+waitpid()      : %6.2f ms (1.00x)\n", ms_serial_fork);
+    printf("  ood_window_run (Shared-VM)   : %6.2f ms (%.2fx) | In-Order=%s [%s]\n",
+           ms_window, ms_serial_fork / (ms_window > 0.01 ? ms_window : 0.01),
+           cstate.order_ok ? "EXACT" : "BROKEN",
+           ok ? "BIT-EXACT" : "MISMATCH");
+    return ok ? 0 : 3;
+}
+
 int main(void) {
     ood_cpu_pool_t *pool = ood_cpu_create(NULL);
     if (!pool) return 1;
@@ -215,6 +307,9 @@ int main(void) {
 
     int r2 = test_outer_loop_comparison(pool);
     if (r2 != 0) { ood_cpu_destroy(pool); return r2; }
+
+    int r3 = test_shared_vm_window(pool);
+    if (r3 != 0) { ood_cpu_destroy(pool); return r3; }
 
     ood_cpu_destroy(pool);
     printf("ALL FORK & OUTER-LOOP TESTS PASSED!\n");
