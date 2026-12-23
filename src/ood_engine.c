@@ -19,6 +19,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <spawn.h>
+#include <errno.h>
 #include <sys/syscall.h>
 
 #include <stdio.h>
@@ -632,7 +633,13 @@ static void ood_dispatch_universal(int target_argc, char **target_argv, char **e
         pid_t pid = -1;
         int sp_rc = posix_spawn(&pid, voxc_bin, NULL, NULL, spawn_argv, envp);
         int status = 0;
-        if (sp_rc != 0 || pid < 0 || waitpid(pid, &status, 0) < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        pid_t wrc = -1;
+        if (sp_rc == 0 && pid >= 0) {
+            do {
+                wrc = waitpid(pid, &status, 0);
+            } while (wrc < 0 && errno == EINTR);
+        }
+        if (sp_rc != 0 || pid < 0 || wrc != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
             fprintf(stderr, "[libood_driver] voxc build-elf failed for %s\n", target);
             close(mfd);
             _exit(127);

@@ -14,6 +14,15 @@
 #include <sys/wait.h>
 #include <sys/mman.h>
 #include <time.h>
+#include <errno.h>
+
+static pid_t waitpid_eintr(pid_t pid, int *status) {
+    pid_t rc;
+    do {
+        rc = waitpid(pid, status, 0);
+    } while (rc < 0 && errno == EINTR);
+    return rc;
+}
 
 static double now_ms(void) {
     struct timespec ts;
@@ -98,14 +107,14 @@ static int test_nested_fork_and_persistent(ood_cpu_pool_t *pool) {
             _exit(0);
         }
         int st2 = 0;
-        waitpid(p2, &st2, 0);
+        waitpid_eintr(p2, &st2);
         ood_cpu_destroy(pool);
         free(arr);
         _exit((WIFEXITED(st2) && WEXITSTATUS(st2) == 0) ? 0 : 14);
     }
 
     int st1 = 0;
-    waitpid(p1, &st1, 0);
+    waitpid_eintr(p1, &st1);
     /* Verify parent pool is completely unaffected after child/grandchild forks */
     w.salt = 44ULL;
     ood_cpu_parallel_for(pool, N, &opts, compute_work, &w);
@@ -137,7 +146,7 @@ static int test_outer_loop_comparison(ood_cpu_pool_t *pool) {
             _exit(0);
         }
         int st = 0;
-        waitpid(pid, &st, 0);
+        waitpid_eintr(pid, &st);
         if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) return 2;
     }
     double ms_serial_fork = now_ms() - t0;
@@ -161,7 +170,7 @@ static int test_outer_loop_comparison(ood_cpu_pool_t *pool) {
     }
     for (int t = 0; t < TASKS; t++) {
         int st = 0;
-        waitpid(pids[t], &st, 0);
+        waitpid_eintr(pids[t], &st);
         if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) return 3;
     }
     double ms_conc_fork = now_ms() - t1;
@@ -265,7 +274,7 @@ static int test_shared_vm_window(ood_cpu_pool_t *pool) {
             _exit(0);
         }
         int st = 0;
-        waitpid(pid, &st, 0);
+        waitpid_eintr(pid, &st);
         if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) { munmap(shm_out, sizeof(uint64_t)); return 2; }
         ref_chain = (ref_chain * 1099511628211ULL) ^ (*shm_out) ^ (uint64_t)i;
     }
