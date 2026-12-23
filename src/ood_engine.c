@@ -186,8 +186,33 @@ static inline bool eng_deque_steal(eng_deque_t *dq, eng_chunk_t *out) {
     return false;
 }
 
+static pthread_once_t g_eng_atfork_once = PTHREAD_ONCE_INIT;
+
+static void eng_atfork_child(void) {
+    pthread_mutex_init(&g_crit_mtx, NULL);
+    atomic_store_explicit(&g_active_nt, 1, memory_order_relaxed);
+    memset(g_wctx, 0, sizeof(g_wctx));
+    atomic_store_explicit(&g_loop.loop_gen, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_loop.init_done, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_loop.barrier_count, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_loop.barrier_sense, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_loop.single_claimed, 0, memory_order_relaxed);
+    g_loop.active = false;
+    if (g_initialized) {
+        for (uint32_t i = 0; i < g_max_threads; i++) {
+            if (g_loop.deques[i].buf) eng_deque_reset(&g_loop.deques[i]);
+        }
+    }
+    /* g_pool itself is fork-safe and retains its MAP_SHARED cross-process core budget */
+}
+
+static void eng_register_atfork(void) {
+    pthread_atfork(NULL, NULL, eng_atfork_child);
+}
+
 static void eng_ensure_init(void) {
     if (g_initialized) return;
+    pthread_once(&g_eng_atfork_once, eng_register_atfork);
     const char *env_v = getenv("OOD_ENGINE_VERBOSE");
     if (env_v && env_v[0] == '1') g_verbose = 1;
 
@@ -214,11 +239,9 @@ static void eng_ensure_init(void) {
 
 __attribute__((constructor))
 static void eng_ctor(void) {
-    /* Only initialize when preloaded into a target binary (not when running standalone launcher) */
-    const char *pre = getenv("LD_PRELOAD");
-    if (pre && strstr(pre, "libood_engine")) {
-        eng_ensure_init();
-    }
+    /* Lazy initialization: short-lived fork+exec children pay zero thread-pool startup/teardown cost. */
+    const char *env_v = getenv("OOD_ENGINE_VERBOSE");
+    if (env_v && env_v[0] == '1') g_verbose = 1;
 }
 
 __attribute__((destructor))
@@ -270,7 +293,13 @@ void GOMP_parallel(void (*fn)(void *), void *data, unsigned num_threads, unsigne
     eng_ensure_init();
     atomic_fetch_add_explicit(&g_stat_regions, 1, memory_order_relaxed);
 
-    uint32_t nt = (num_threads > 0 && num_threads <= g_max_threads) ? num_threads : g_max_threads;
+    uint32_t nt;
+    if (num_threads > 0) {
+        nt = (num_threads <= g_max_threads) ? num_threads : g_max_threads;
+    } else {
+        nt = ood_cpu_available_threads(g_pool);
+        if (nt > g_max_threads) nt = g_max_threads;
+    }
     uint32_t cwid = eng_current_wid();
     if (nt <= 1 || g_wctx[cwid].in_parallel) {
         fn(data);
@@ -284,8 +313,7 @@ void GOMP_parallel(void (*fn)(void *), void *data, unsigned num_threads, unsigne
     atomic_fetch_add_explicit(&g_loop.loop_gen, 1, memory_order_release);
 
     eng_par_ctx_t pc = { .fn = fn, .data = data, .nthreads = nt };
-    ood_dispatch_opts_t dopts = { .policy = OOD_POLICY_STATIC, .grain_size = 1, .expected_skew = 0 };
-    ood_cpu_parallel_for(g_pool, (size_t)nt, &dopts, eng_par_worker, &pc);
+    ood_cpu_parallel_team(g_pool, nt, eng_par_worker, &pc);
 }
 
 void GOMP_barrier(void) {
@@ -441,7 +469,13 @@ static void eng_parallel_loop_common(void (*fn)(void *), void *data, unsigned nu
     (void)flags;
     eng_ensure_init();
     atomic_fetch_add_explicit(&g_stat_regions, 1, memory_order_relaxed);
-    uint32_t nt = (num_threads > 0 && num_threads <= g_max_threads) ? num_threads : g_max_threads;
+    uint32_t nt;
+    if (num_threads > 0) {
+        nt = (num_threads <= g_max_threads) ? num_threads : g_max_threads;
+    } else {
+        nt = ood_cpu_available_threads(g_pool);
+        if (nt > g_max_threads) nt = g_max_threads;
+    }
     uint32_t cwid = eng_current_wid();
     if (nt <= 1 || g_wctx[cwid].in_parallel) {
         eng_partition_loop_deques(1, start, end, incr, chunk_size);
@@ -456,8 +490,7 @@ static void eng_parallel_loop_common(void (*fn)(void *), void *data, unsigned nu
     atomic_fetch_add_explicit(&g_loop.loop_gen, 1, memory_order_release);
 
     eng_par_ctx_t pc = { .fn = fn, .data = data, .nthreads = nt };
-    ood_dispatch_opts_t dopts = { .policy = OOD_POLICY_STATIC, .grain_size = 1, .expected_skew = 0 };
-    ood_cpu_parallel_for(g_pool, (size_t)nt, &dopts, eng_par_worker, &pc);
+    ood_cpu_parallel_team(g_pool, nt, eng_par_worker, &pc);
 }
 
 void GOMP_parallel_loop_static(void (*fn)(void *), void *d, unsigned nt, long s, long e, long i, long cs, unsigned f) {
@@ -738,6 +771,21 @@ static void __attribute__((used, noreturn)) ood_engine_main(int argc, char **arg
         }
 
         int extra = argc - argi;
+        /* If user passed an explicit ELF binary (e.g. --shell /bin/sh -c ...), exec it directly instead of feeding it as a script to bash */
+        if (extra > 0 && argv[argi][0] != '-' && access(argv[argi], X_OK) == 0) {
+            int fd = open(argv[argi], O_RDONLY);
+            if (fd >= 0) {
+                unsigned char magic[4] = {0};
+                if (read(fd, magic, 4) == 4 &&
+                    magic[0] == 0x7f && magic[1] == 'E' && magic[2] == 'L' && magic[3] == 'F') {
+                    sh = argv[argi];
+                    argi++;
+                    extra--;
+                }
+                close(fd);
+            }
+        }
+
         int sh_argc = 0;
         char *sh_argv[1024];
         sh_argv[sh_argc++] = (char *)sh;
@@ -770,7 +818,6 @@ static void __attribute__((used, noreturn)) ood_engine_main(int argc, char **arg
             fflush(stderr);
         }
 
-        ood_engine_preinit();
         ood_elf_load_and_jump(sh_argc, sh_argv, environ, verbose_flag);
     }
 

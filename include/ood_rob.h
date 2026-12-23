@@ -683,7 +683,9 @@ static inline void ood_rob_execute(ood_cpu_pool_t *pool, ood_rob_t *rob, uint64_
         if (ood_rob_ensure_worker_buf(rob, w, max_slice) != 0) return;
     }
 
-    ood_rob_persist_ctx_t *pc = (ood_rob_persist_ctx_t *)calloc(1, sizeof(ood_rob_persist_ctx_t));
+    size_t pc_bytes = (sizeof(ood_rob_persist_ctx_t) + 63u) & ~(size_t)63u;
+    ood_rob_persist_ctx_t *pc = (ood_rob_persist_ctx_t *)aligned_alloc(64, pc_bytes);
+    if (pc) memset(pc, 0, pc_bytes);
     if (!pc) return;
 
     rob->gen++;

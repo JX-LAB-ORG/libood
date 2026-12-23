@@ -51,6 +51,18 @@ typedef struct {
 ood_cpu_pool_t *ood_cpu_create(const ood_cpu_config_t *cfg);
 void            ood_cpu_destroy(ood_cpu_pool_t *pool);
 uint32_t        ood_cpu_num_threads(const ood_cpu_pool_t *pool);
+uint32_t        ood_cpu_available_threads(const ood_cpu_pool_t *pool);
+
+/*
+ * Launches an exact team of nthreads workers [0, nthreads), invoking fn(wid, wid, wid+1, user_ctx)
+ * once per worker. Fork-safe and participates in cross-process core-budget tracking.
+ */
+ood_status_t ood_cpu_parallel_team(
+    ood_cpu_pool_t *pool,
+    uint32_t        nthreads,
+    ood_range_fn    fn,
+    void           *user_ctx
+);
 
 /*
  * Parallel-for over [0, count) using either static fast-path or Chase-Lev work-stealing.
