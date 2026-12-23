@@ -188,7 +188,9 @@ static inline int ood_rob_ensure_worker_buf(ood_rob_t *rob, uint32_t wid, size_t
         uint32_t new_cap = rob->wbuf_cap ? rob->wbuf_cap : 16u;
         while (new_cap <= wid) new_cap <<= 1;
         if (new_cap > OOD_ROB_MAX_WORKERS) new_cap = OOD_ROB_MAX_WORKERS;
-        ood_rob_worker_buf_t *nw = (ood_rob_worker_buf_t *)calloc(new_cap, sizeof(ood_rob_worker_buf_t));
+        size_t nw_bytes = ((size_t)new_cap * sizeof(ood_rob_worker_buf_t) + 63u) & ~(size_t)63u;
+        ood_rob_worker_buf_t *nw = (ood_rob_worker_buf_t *)aligned_alloc(64, nw_bytes);
+        if (nw) memset(nw, 0, nw_bytes);
         if (!nw) return -1;
         if (rob->wbufs) {
             memcpy(nw, rob->wbufs, (size_t)rob->wbuf_cap * sizeof(ood_rob_worker_buf_t));

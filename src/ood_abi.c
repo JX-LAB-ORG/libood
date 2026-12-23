@@ -24,10 +24,22 @@
 /* =========================================================================
  * 1. External Arena / Memory Allocation Hooks (vk 4-Region Zero-Copy)
  * ========================================================================= */
-static pthread_mutex_t   g_arena_lock  = PTHREAD_MUTEX_INITIALIZER;
-static ood_alloc_hooks_t g_arena_hooks = { NULL, NULL, NULL, NULL, NULL };
+static pthread_mutex_t   g_arena_lock    = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t   g_abi_pool_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_once_t    g_abi_atfork_once = PTHREAD_ONCE_INIT;
+static ood_alloc_hooks_t g_arena_hooks   = { NULL, NULL, NULL, NULL, NULL };
+
+static void ood_abi_atfork_child(void) {
+    pthread_mutex_init(&g_arena_lock, NULL);
+    pthread_mutex_init(&g_abi_pool_lock, NULL);
+}
+
+static void ood_abi_register_atfork(void) {
+    pthread_atfork(NULL, NULL, ood_abi_atfork_child);
+}
 
 int ood_set_alloc_hooks(const ood_alloc_hooks_t *hooks) {
+    pthread_once(&g_abi_atfork_once, ood_abi_register_atfork);
     pthread_mutex_lock(&g_arena_lock);
     if (hooks) {
         g_arena_hooks = *hooks;
@@ -320,13 +332,13 @@ void ood_elf_unmap_stream(const ood_stream_elf_info_t *info) {
 /* =========================================================================
  * 5. Process-Global Stable Micro-ABI Vtable (ood_abi_v1_t)
  * ========================================================================= */
-static pthread_mutex_t g_abi_pool_lock = PTHREAD_MUTEX_INITIALIZER;
 static ood_cpu_pool_t *g_abi_pool      = NULL;
 static _Atomic uint64_t g_abi_proof_flags = 0ULL;
 
 static ood_cpu_pool_t *ood_abi_ensure_pool(void) {
     ood_cpu_pool_t *p = __atomic_load_n(&g_abi_pool, __ATOMIC_ACQUIRE);
     if (p) return p;
+    pthread_once(&g_abi_atfork_once, ood_abi_register_atfork);
     pthread_mutex_lock(&g_abi_pool_lock);
     p = g_abi_pool;
     if (!p) {

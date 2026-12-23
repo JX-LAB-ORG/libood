@@ -780,7 +780,16 @@ static inline void ood_bcache_pause(void) {
 #endif
 }
 
+static pthread_once_t g_bcache_atfork_once = PTHREAD_ONCE_INIT;
+static void ood_bcache_atfork_child(void) {
+    atomic_store_explicit(&g_bcache_lock, 0, memory_order_relaxed);
+}
+static void ood_bcache_register_atfork(void) {
+    pthread_atfork(NULL, NULL, ood_bcache_atfork_child);
+}
+
 static inline void ood_bcache_lock_acquire(void) {
+    pthread_once(&g_bcache_atfork_once, ood_bcache_register_atfork);
     uint32_t spins = 0;
     while (atomic_exchange_explicit(&g_bcache_lock, 1, memory_order_acquire) != 0) {
         if (++spins > 2048u) {

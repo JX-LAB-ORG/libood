@@ -210,8 +210,9 @@ static void eng_register_atfork(void) {
     pthread_atfork(NULL, NULL, eng_atfork_child);
 }
 
-static void eng_ensure_init(void) {
-    if (g_initialized) return;
+static pthread_once_t g_eng_init_once = PTHREAD_ONCE_INIT;
+
+static void eng_init_once_fn(void) {
     pthread_once(&g_eng_atfork_once, eng_register_atfork);
     const char *env_v = getenv("OOD_ENGINE_VERBOSE");
     if (env_v && env_v[0] == '1') g_verbose = 1;
@@ -234,7 +235,12 @@ static void eng_ensure_init(void) {
     for (uint32_t i = 0; i < g_max_threads; i++) {
         eng_deque_init(&g_loop.deques[i], 8192, i);
     }
-    g_initialized = 1;
+    __atomic_store_n(&g_initialized, 1, __ATOMIC_RELEASE);
+}
+
+static void eng_ensure_init(void) {
+    if (__builtin_expect(__atomic_load_n(&g_initialized, __ATOMIC_ACQUIRE), 1)) return;
+    pthread_once(&g_eng_init_once, eng_init_once_fn);
 }
 
 __attribute__((constructor))
@@ -385,10 +391,53 @@ static bool eng_loop_next_common(long *istart, long *iend) {
     return false;
 }
 
+static void eng_partition_loop_deques(uint32_t nt, long start, long end, long incr, long chunk_size) {
+    atomic_fetch_add_explicit(&g_stat_loops, 1, memory_order_relaxed);
+    g_loop.incr = incr;
+    for (uint32_t i = 0; i < nt; i++) eng_deque_reset(&g_loop.deques[i]);
+    if (incr == 0) return;
+
+    long total_iters = 0;
+    if (incr > 0 && start < end) {
+        total_iters = (end - start + incr - 1) / incr;
+    } else if (incr < 0 && start > end) {
+        long step = -incr;
+        total_iters = (start - end + step - 1) / step;
+    } else {
+        return;
+    }
+
+    long cs = (chunk_size > 0) ? chunk_size : 0;
+    if (cs == 0) {
+        cs = total_iters / (long)(nt * 32u);
+        if (cs < 1) cs = 1;
+    }
+    long max_chunks = (long)nt * (long)(g_loop.deques[0].cap - 2u);
+    if ((total_iters + cs - 1) / cs > max_chunks) {
+        cs = (total_iters + max_chunks - 1) / max_chunks;
+    }
+    long total_chunks = (total_iters + cs - 1) / cs;
+    long chunks_per_w = (total_chunks + (long)nt - 1) / (long)nt;
+    for (long c = 0; c < total_chunks; c++) {
+        uint32_t owner = (uint32_t)(c / chunks_per_w);
+        if (owner >= nt) owner = nt - 1u;
+        eng_chunk_t ch;
+        ch.start = start + c * cs * incr;
+        ch.end   = ch.start + cs * incr;
+        if (incr > 0) {
+            if (ch.end > end) ch.end = end;
+        } else {
+            if (ch.end < end) ch.end = end;
+        }
+        eng_deque_push(&g_loop.deques[owner], ch);
+    }
+}
+
 static bool eng_loop_start_common(long start, long end, long incr, long chunk_size,
                                   long *istart, long *iend) {
     uint32_t nt = g_wctx[eng_current_wid()].nthreads ? g_wctx[eng_current_wid()].nthreads : 1u;
     if (nt <= 1) {
+        if (g_loop.deques[0].buf) eng_deque_reset(&g_loop.deques[0]);
         if ((incr > 0 && start >= end) || (incr < 0 && start <= end) || incr == 0) return false;
         *istart = start; *iend = end;
         return true;
@@ -398,33 +447,7 @@ static bool eng_loop_start_common(long start, long end, long incr, long chunk_si
     uint32_t expected = 0;
     if (atomic_compare_exchange_strong_explicit(
             &g_loop.init_done, &expected, 1, memory_order_acq_rel, memory_order_acquire)) {
-        atomic_fetch_add_explicit(&g_stat_loops, 1, memory_order_relaxed);
-        g_loop.incr = incr;
-        for (uint32_t i = 0; i < nt; i++) eng_deque_reset(&g_loop.deques[i]);
-
-        if (incr > 0 && start < end) {
-            long total_iters = (end - start + incr - 1) / incr;
-            long cs = (chunk_size > 0) ? chunk_size : 0;
-            if (cs == 0) {
-                cs = total_iters / (long)(nt * 32u);
-                if (cs < 1) cs = 1;
-            }
-            long max_chunks = (long)nt * (long)(g_loop.deques[0].cap - 2u);
-            if ((total_iters + cs - 1) / cs > max_chunks) {
-                cs = (total_iters + max_chunks - 1) / max_chunks;
-            }
-            long total_chunks = (total_iters + cs - 1) / cs;
-            long chunks_per_w = (total_chunks + (long)nt - 1) / (long)nt;
-            for (long c = 0; c < total_chunks; c++) {
-                uint32_t owner = (uint32_t)(c / chunks_per_w);
-                if (owner >= nt) owner = nt - 1u;
-                eng_chunk_t ch;
-                ch.start = start + c * cs * incr;
-                ch.end   = ch.start + cs * incr;
-                if (ch.end > end) ch.end = end;
-                eng_deque_push(&g_loop.deques[owner], ch);
-            }
-        }
+        eng_partition_loop_deques(nt, start, end, incr, chunk_size);
         atomic_store_explicit(&g_loop.init_done, 2, memory_order_release);
     } else {
         while (atomic_load_explicit(&g_loop.init_done, memory_order_acquire) < 2) {
@@ -433,35 +456,6 @@ static bool eng_loop_start_common(long start, long end, long incr, long chunk_si
     }
 
     return eng_loop_next_common(istart, iend);
-}
-
-static void eng_partition_loop_deques(uint32_t nt, long start, long end, long incr, long chunk_size) {
-    atomic_fetch_add_explicit(&g_stat_loops, 1, memory_order_relaxed);
-    g_loop.incr = incr;
-    for (uint32_t i = 0; i < nt; i++) eng_deque_reset(&g_loop.deques[i]);
-    if (incr > 0 && start < end) {
-        long total_iters = (end - start + incr - 1) / incr;
-        long cs = (chunk_size > 0) ? chunk_size : 0;
-        if (cs == 0) {
-            cs = total_iters / (long)(nt * 32u);
-            if (cs < 1) cs = 1;
-        }
-        long max_chunks = (long)nt * (long)(g_loop.deques[0].cap - 2u);
-        if ((total_iters + cs - 1) / cs > max_chunks) {
-            cs = (total_iters + max_chunks - 1) / max_chunks;
-        }
-        long total_chunks = (total_iters + cs - 1) / cs;
-        long chunks_per_w = (total_chunks + (long)nt - 1) / (long)nt;
-        for (long c = 0; c < total_chunks; c++) {
-            uint32_t owner = (uint32_t)(c / chunks_per_w);
-            if (owner >= nt) owner = nt - 1u;
-            eng_chunk_t ch;
-            ch.start = start + c * cs * incr;
-            ch.end   = ch.start + cs * incr;
-            if (ch.end > end) ch.end = end;
-            eng_deque_push(&g_loop.deques[owner], ch);
-        }
-    }
 }
 
 static void eng_parallel_loop_common(void (*fn)(void *), void *data, unsigned num_threads,
