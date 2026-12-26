@@ -97,6 +97,19 @@ static void rob_macro_op(uint64_t seq, ood_rob_ctx_t *ctx, void *varg) {
     }
 }
 
+static void rob_decode_op(uint64_t seq, ood_rob_uop_t *out, void *varg) {
+    const bench_arg_t *ba = (const bench_arg_t *)varg;
+    const macro_op_t *op = &ba->ops[seq];
+    if (op->src_id == op->dst_id) {
+        out->obj_ids[0] = op->src_id;
+        out->n_objs = 1;
+    } else {
+        out->obj_ids[0] = op->src_id;
+        out->obj_ids[1] = op->dst_id;
+        out->n_objs = 2;
+    }
+}
+
 static void init_entities(entity_t *objs, uint32_t n) {
     for (uint32_t i = 0; i < n; i++) {
         objs[i].x     = (double)(i % 64) * 1.5;
@@ -169,10 +182,25 @@ static void run_case(ood_cpu_pool_t *pool, const char *label, uint32_t n_objs,
     uint64_t tdiffs = 0;
     double max_d = verify_bit_exact(ref, got, n_objs, &tdiffs);
 
-    printf("  %-26s | 1-Core Seq=%6.2f ms | Macro-ROB=%6.2f ms | Speedup=%4.2fx | Squash=%5.1f%% | %s (diff=%.1e, td=%llu)\n",
-           label, seq_ms, rob_ms, seq_ms / rob_ms, stats.squash_rate,
-           (max_d == 0.0 && tdiffs == 0) ? "[BIT-EXACT]" : "[MISMATCH!]",
-           max_d, (unsigned long long)tdiffs);
+    /* True CPU-Style Tomasulo Out-of-Order (Scoreboard + Ready-Issue, zero squashes) */
+    ood_rob_stats_t tstats = {0};
+    init_entities(got, n_objs);
+    ood_rob_execute_tomasulo(pool, &rob, n_ops < 512 ? n_ops : 512, rob_decode_op, rob_macro_op, &barg, &tstats);
+    init_entities(got, n_objs);
+
+    double t2 = now_ms();
+    ood_rob_execute_tomasulo(pool, &rob, n_ops, rob_decode_op, rob_macro_op, &barg, &tstats);
+    double tom_ms = now_ms() - t2;
+
+    uint64_t tdiffs2 = 0;
+    double max_d2 = verify_bit_exact(ref, got, n_objs, &tdiffs2);
+
+    printf("  %-26s | Seq=%6.2f ms | SpecROB=%6.2f ms (%4.2fx, sq=%5.1f%%) %s | Tomasulo=%6.2f ms (%4.2fx, sq=0.0%%) %s\n",
+           label, seq_ms,
+           rob_ms, seq_ms / rob_ms, stats.squash_rate,
+           (max_d == 0.0 && tdiffs == 0) ? "[OK]" : "[FAIL!]",
+           tom_ms, seq_ms / tom_ms,
+           (max_d2 == 0.0 && tdiffs2 == 0) ? "[BIT-EXACT]" : "[MISMATCH!]");
 
     ood_rob_destroy(&rob);
     free(ref); free(got); free(ops);
