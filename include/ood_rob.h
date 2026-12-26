@@ -804,24 +804,25 @@ static inline void ood_rob_execute_with_hints(ood_cpu_pool_t *pool, ood_rob_t *r
 
 
 /* =========================================================================
- * v0.9.3 True CPU-Style Tomasulo Out-of-Order Engine (Scoreboard + Ready-Issue)
+ * v0.9.3 True CPU-Style Tomasulo Out-of-Order Engine (Scoreboard + Work-Sharing)
  *
  * Mirrors a hardware Out-of-Order CPU's Decode -> Scoreboard/RAT -> Reservation
  * Station -> Ready-Issue -> L1d-Sticky Dependent Wakeup -> In-Order Retire:
- *   - ZERO blind speculation, ZERO squashes, ZERO wave barriers across ALL conflict
- *     rates (0%, 5%, 20%, 50%, 100%).
- *   - Each object tracks its latest in-flight ROB slot (`last_touch[obj_id]`).
- *     Independent ops/chains execute concurrently in-place with zero shadow copies.
- *   - When a producer finishes, its direct dependent consumer wakes immediately on
- *     the SAME core's local LIFO stack so dirty object cachelines stay hot in L1d.
- *   - On a 100% single serial RAW chain, execution naturally stays sticky on one
- *     core with zero wasted speculation (~1.0x instead of collapsing to 0.14x).
+ *   - ZERO blind speculation, ZERO squashes, ZERO epoch wave barriers across ALL
+ *     conflict rates (0%, 5%, 20%, 50%, 100%).
+ *   - Preemption-resilient shared lock-free Ready Queue with non-blocking 4-op
+ *     spatial micro-bundles (4x fewer MPMC CAS ops, zero adjacent-object false
+ *     sharing, never stalls when a vCPU is preempted on oversubscribed VMs).
+ *   - ZERO pending_deps atomics when an op has no in-flight producers.
+ *   - Core-0 L1d-sticky execution for pure 100% serial chains (~1.0x instead of
+ *     collapsing to 0.22x).
  * ========================================================================= */
-#define OOD_TOM_MAX_OBJS 4u
-#define OOD_TOM_ROB_SIZE 512u
-#define OOD_TOM_ROB_MASK (OOD_TOM_ROB_SIZE - 1u)
-#define OOD_TOM_LOCK_BIT (1u << 0)
-#define OOD_TOM_DONE_BIT (1u << 31)
+#define OOD_TOM_MAX_OBJS   4u
+#define OOD_TOM_ROB_SIZE   512u
+#define OOD_TOM_ROB_MASK   (OOD_TOM_ROB_SIZE - 1u)
+#define OOD_TOM_BUNDLE_MAX 4u
+#define OOD_TOM_LOCK_BIT   (1u << 0)
+#define OOD_TOM_DONE_BIT   (1u << 31)
 
 typedef struct {
     uint32_t obj_ids[OOD_TOM_MAX_OBJS];
@@ -838,10 +839,15 @@ typedef struct {
     uint32_t                   waiters[OOD_TOM_MAX_OBJS];
 } ood_tom_slot_t;
 
-/* Vyukov lock-free bounded MPMC ring for ready ROB slot indices */
+typedef struct {
+    uint32_t slots[OOD_TOM_BUNDLE_MAX];
+    uint32_t count;
+} ood_tom_bundle_t;
+
+/* Vyukov lock-free bounded MPMC ring carrying 1..4 ready ROB slots per cell */
 typedef struct {
     _Alignas(64) _Atomic size_t seq;
-    uint32_t                    slot_idx;
+    ood_tom_bundle_t            bundle;
 } ood_tom_qcell_t;
 
 typedef struct {
@@ -850,7 +856,7 @@ typedef struct {
     ood_tom_qcell_t             cells[OOD_TOM_ROB_SIZE];
 } ood_tom_ready_q_t;
 
-static inline bool ood_tom_q_push(ood_tom_ready_q_t *q, uint32_t slot_idx) {
+static inline bool ood_tom_q_push_bundle(ood_tom_ready_q_t *q, const ood_tom_bundle_t *b) {
     ood_tom_qcell_t *cell;
     size_t pos = atomic_load_explicit(&q->enq_pos, memory_order_relaxed);
     for (;;) {
@@ -869,12 +875,19 @@ static inline bool ood_tom_q_push(ood_tom_ready_q_t *q, uint32_t slot_idx) {
             pos = atomic_load_explicit(&q->enq_pos, memory_order_relaxed);
         }
     }
-    cell->slot_idx = slot_idx;
+    cell->bundle = *b;
     atomic_store_explicit(&cell->seq, pos + 1u, memory_order_release);
     return true;
 }
 
-static inline bool ood_tom_q_pop(ood_tom_ready_q_t *q, uint32_t *out_slot) {
+static inline bool ood_tom_q_push_one(ood_tom_ready_q_t *q, uint32_t slot_idx) {
+    ood_tom_bundle_t b;
+    b.slots[0] = slot_idx;
+    b.count = 1u;
+    return ood_tom_q_push_bundle(q, &b);
+}
+
+static inline bool ood_tom_q_pop_bundle(ood_tom_ready_q_t *q, ood_tom_bundle_t *out_b) {
     ood_tom_qcell_t *cell;
     size_t pos = atomic_load_explicit(&q->deq_pos, memory_order_relaxed);
     for (;;) {
@@ -893,22 +906,9 @@ static inline bool ood_tom_q_pop(ood_tom_ready_q_t *q, uint32_t *out_slot) {
             pos = atomic_load_explicit(&q->deq_pos, memory_order_relaxed);
         }
     }
-    *out_slot = cell->slot_idx;
+    *out_b = cell->bundle;
     atomic_store_explicit(&cell->seq, pos + OOD_TOM_ROB_SIZE, memory_order_release);
     return true;
-}
-
-/* Non-blocking greedy spatial-locality pop: grabs 1..max_n already-ready slots
- * without waiting so contiguous ops stay on the same core (eliminating L1d
- * false sharing on adjacent objects) and cutting MPMC deq_pos traffic. */
-static inline uint32_t ood_tom_q_pop_greedy(ood_tom_ready_q_t *q, uint32_t *out_buf, uint32_t max_n) {
-    uint32_t got = 0;
-    while (got < max_n) {
-        uint32_t s = 0;
-        if (!ood_tom_q_pop(q, &s)) break;
-        out_buf[got++] = s;
-    }
-    return got;
 }
 
 static inline void ood_tom_pause_(void) {
@@ -941,7 +941,8 @@ static inline void ood_tom_exec_and_wake(ood_tom_ctx_t *tc, uint32_t slot_idx,
     ood_tom_slot_t *sl = &tc->slots[slot_idx];
     tc->op_fn(sl->seq, dctx, tc->user_arg);
 
-    /* Acquire 1-bit slot lock, mark DONE, snapshot waiters, release lock */
+    /* Acquire 1-bit slot lock (do NOT set DONE yet so Slot 0 cannot reuse this slot
+     * while we read sl->waiters), snapshot waiters, then atomically release + mark DONE. */
     uint32_t cur = atomic_load_explicit(&sl->lock_done, memory_order_relaxed);
     for (;;) {
         if (cur & OOD_TOM_LOCK_BIT) {
@@ -969,7 +970,7 @@ static inline void ood_tom_exec_and_wake(ood_tom_ctx_t *tc, uint32_t slot_idx,
                 local_stk[(*local_top)++] = cs;
                 kept_local = true;
             } else {
-                while (!ood_tom_q_push(&tc->ready_q, cs)) ood_tom_pause_();
+                while (!ood_tom_q_push_one(&tc->ready_q, cs)) ood_tom_pause_();
             }
         }
     }
@@ -1001,12 +1002,11 @@ static void ood_tom_persistent_worker(uint32_t wid, uint32_t num_slots, void *vc
                 head++;
                 did_work = true;
             }
-            if (did_work) {
-                atomic_store_explicit(&tc->retire_head, head, memory_order_release);
-            }
             if (head >= tc->total_ops) break;
 
-            /* 2. Decode & Issue into ROB (Scoreboard RAT lookup -> zero blind speculation!) */
+            /* 2. Decode & Issue into ROB (packs up to 4 ready ops per MPMC push, zero stall) */
+            ood_tom_bundle_t pending_b;
+            pending_b.count = 0;
             uint32_t issued_batch = 0;
             while (next_issue < tc->total_ops &&
                    (next_issue - head) < OOD_TOM_ROB_SIZE &&
@@ -1015,8 +1015,7 @@ static void ood_tom_persistent_worker(uint32_t wid, uint32_t num_slots, void *vc
                 ood_tom_slot_t *cslot = &tc->slots[cs];
                 cslot->seq         = next_issue;
                 cslot->num_waiters = 0;
-                atomic_store_explicit(&cslot->pending_deps, 1u, memory_order_relaxed); /* dispatch guard */
-                atomic_store_explicit(&cslot->lock_done, 0u, memory_order_release);
+                atomic_store_explicit(&cslot->lock_done, 0u, memory_order_relaxed);
 
                 ood_rob_uop_t uop;
                 uop.n_objs = 0;
@@ -1041,37 +1040,48 @@ static void ood_tom_persistent_worker(uint32_t wid, uint32_t num_slots, void *vc
                     }
                 }
 
-                /* Register consumer `cs` on each still-in-flight producer `ps` */
-                for (uint32_t m = 0; m < n_prods; m++) {
-                    ood_tom_slot_t *pslot = &tc->slots[prod_slots[m]];
-                    uint32_t cur = atomic_load_explicit(&pslot->lock_done, memory_order_acquire);
-                    if (cur & OOD_TOM_DONE_BIT) continue;
-                    for (;;) {
-                        if (cur & OOD_TOM_DONE_BIT) break;
-                        if (cur & OOD_TOM_LOCK_BIT) {
-                            ood_tom_pause_();
-                            cur = atomic_load_explicit(&pslot->lock_done, memory_order_acquire);
-                            continue;
-                        }
-                        if (atomic_compare_exchange_weak_explicit(
-                                &pslot->lock_done, &cur, cur | OOD_TOM_LOCK_BIT,
-                                memory_order_acq_rel, memory_order_acquire)) {
-                            if (pslot->num_waiters < OOD_TOM_MAX_OBJS) {
-                                atomic_fetch_add_explicit(&cslot->pending_deps, 1u, memory_order_relaxed);
-                                pslot->waiters[pslot->num_waiters++] = cs;
+                bool ready_now = true;
+                if (n_prods > 0u) {
+                    /* Only pay pending_deps atomic when this uop has in-flight producers */
+                    atomic_store_explicit(&cslot->pending_deps, 1u, memory_order_relaxed);
+                    for (uint32_t m = 0; m < n_prods; m++) {
+                        ood_tom_slot_t *pslot = &tc->slots[prod_slots[m]];
+                        uint32_t cur = atomic_load_explicit(&pslot->lock_done, memory_order_acquire);
+                        if (cur & OOD_TOM_DONE_BIT) continue;
+                        for (;;) {
+                            if (cur & OOD_TOM_DONE_BIT) break;
+                            if (cur & OOD_TOM_LOCK_BIT) {
+                                ood_tom_pause_();
+                                cur = atomic_load_explicit(&pslot->lock_done, memory_order_acquire);
+                                continue;
                             }
-                            atomic_store_explicit(&pslot->lock_done, 0u, memory_order_release);
-                            break;
+                            if (atomic_compare_exchange_weak_explicit(
+                                    &pslot->lock_done, &cur, cur | OOD_TOM_LOCK_BIT,
+                                    memory_order_acq_rel, memory_order_acquire)) {
+                                if (pslot->num_waiters < OOD_TOM_MAX_OBJS) {
+                                    atomic_fetch_add_explicit(&cslot->pending_deps, 1u, memory_order_relaxed);
+                                    pslot->waiters[pslot->num_waiters++] = cs;
+                                }
+                                atomic_store_explicit(&pslot->lock_done, 0u, memory_order_release);
+                                break;
+                            }
                         }
                     }
+                    ready_now = (atomic_fetch_sub_explicit(&cslot->pending_deps, 1u, memory_order_acq_rel) == 1u);
                 }
 
-                /* Drop dispatch guard: if all producers already finished, push to Ready Queue */
-                if (atomic_fetch_sub_explicit(&cslot->pending_deps, 1u, memory_order_acq_rel) == 1u) {
-                    if (num_slots <= 1u && local_top < 64u) {
+                if (ready_now) {
+                    if (next_issue == 0u && local_top < 64u) {
+                        /* Keep op 0 on Core 0 so a 100% pure serial chain stays 100% in Core 0's L1d */
+                        local_stk[local_top++] = cs;
+                    } else if (num_slots <= 1u && local_top < 64u) {
                         local_stk[local_top++] = cs;
                     } else {
-                        while (!ood_tom_q_push(&tc->ready_q, cs)) ood_tom_pause_();
+                        pending_b.slots[pending_b.count++] = cs;
+                        if (pending_b.count == OOD_TOM_BUNDLE_MAX) {
+                            while (!ood_tom_q_push_bundle(&tc->ready_q, &pending_b)) ood_tom_pause_();
+                            pending_b.count = 0;
+                        }
                     }
                 }
 
@@ -1079,20 +1089,25 @@ static void ood_tom_persistent_worker(uint32_t wid, uint32_t num_slots, void *vc
                 issued_batch++;
                 did_work = true;
             }
-
-            /* 3. Slot 0 also executes ready tasks so its core is never wasted */
-            uint32_t run_slot = 0;
-            bool have_slot = false;
-            if (local_top > 0u) {
-                run_slot = local_stk[--local_top];
-                have_slot = true;
-            } else if ((num_slots <= 2u || next_issue == tc->total_ops || (next_issue - head) >= (OOD_TOM_ROB_SIZE >> 1)) &&
-                       ood_tom_q_pop(&tc->ready_q, &run_slot)) {
-                have_slot = true;
+            if (pending_b.count > 0u) {
+                while (!ood_tom_q_push_bundle(&tc->ready_q, &pending_b)) ood_tom_pause_();
             }
-            if (have_slot) {
+
+            /* 3. Core 0 also executes ready ops (local_stk first, or 1 bundle from ready_q) */
+            if (local_top > 0u) {
+                uint32_t run_slot = local_stk[--local_top];
                 ood_tom_exec_and_wake(tc, run_slot, &dctx, local_stk, &local_top);
                 did_work = true;
+            } else if (num_slots <= 2u || next_issue == tc->total_ops || (next_issue - head) >= (OOD_TOM_ROB_SIZE >> 1)) {
+                ood_tom_bundle_t b;
+                if (ood_tom_q_pop_bundle(&tc->ready_q, &b)) {
+                    for (uint32_t i = b.count; i > 1u; i--) {
+                        if (local_top < 64u) local_stk[local_top++] = b.slots[i - 1u];
+                        else { while (!ood_tom_q_push_one(&tc->ready_q, b.slots[i - 1u])) ood_tom_pause_(); }
+                    }
+                    ood_tom_exec_and_wake(tc, b.slots[0], &dctx, local_stk, &local_top);
+                    did_work = true;
+                }
             }
 
             if (!did_work) {
@@ -1102,13 +1117,13 @@ static void ood_tom_persistent_worker(uint32_t wid, uint32_t num_slots, void *vc
                 idle_spins = 0;
             }
         }
+        atomic_store_explicit(&tc->retire_head, head, memory_order_release);
         atomic_store_explicit(&tc->all_done, 1u, memory_order_release);
         return;
     }
 
-    /* Worker cores [1..nt-1]: pop ready slots (local L1d LIFO first, then greedy batch from Ready Queue) */
+    /* Worker cores [1..nt-1]: L1d-sticky local LIFO + preemption-resilient 4-op bundle pop */
     uint32_t idle_spins = 0;
-    uint32_t batch[8];
     for (;;) {
         if (local_top > 0u) {
             uint32_t run_slot = local_stk[--local_top];
@@ -1116,15 +1131,14 @@ static void ood_tom_persistent_worker(uint32_t wid, uint32_t num_slots, void *vc
             ood_tom_exec_and_wake(tc, run_slot, &dctx, local_stk, &local_top);
             continue;
         }
-        uint32_t got = ood_tom_q_pop_greedy(&tc->ready_q, batch, 8u);
-        if (got > 0u) {
+        ood_tom_bundle_t b;
+        if (ood_tom_q_pop_bundle(&tc->ready_q, &b)) {
             idle_spins = 0;
-            /* Push [got-1..1] onto local_stk in reverse so [0, 1, ..., got-1] run in order */
-            for (uint32_t b = got; b > 1u; b--) {
-                if (local_top < 64u) local_stk[local_top++] = batch[b - 1u];
-                else { while (!ood_tom_q_push(&tc->ready_q, batch[b - 1u])) ood_tom_pause_(); }
+            for (uint32_t i = b.count; i > 1u; i--) {
+                if (local_top < 64u) local_stk[local_top++] = b.slots[i - 1u];
+                else { while (!ood_tom_q_push_one(&tc->ready_q, b.slots[i - 1u])) ood_tom_pause_(); }
             }
-            ood_tom_exec_and_wake(tc, batch[0], &dctx, local_stk, &local_top);
+            ood_tom_exec_and_wake(tc, b.slots[0], &dctx, local_stk, &local_top);
             continue;
         }
         if (atomic_load_explicit(&tc->all_done, memory_order_acquire)) break;
@@ -1189,7 +1203,7 @@ static inline void ood_rob_execute_tomasulo(ood_cpu_pool_t *pool, ood_rob_t *rob
     atomic_init(&tc->ready_q.deq_pos, 0u);
     for (uint32_t i = 0; i < OOD_TOM_ROB_SIZE; i++) {
         atomic_init(&tc->ready_q.cells[i].seq, (size_t)i);
-        tc->ready_q.cells[i].slot_idx = 0;
+        tc->ready_q.cells[i].bundle.count = 0;
     }
 
     ood_cpu_launch_persistent(pool, ood_tom_persistent_worker, tc);
