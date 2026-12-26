@@ -155,8 +155,23 @@ static void ood_cpu_register_atfork(void) {
     pthread_atfork(NULL, NULL, ood_cpu_atfork_child);
 }
 
+static _Thread_local ood_cpu_pool_t *t_ood_in_pool = NULL;
+
+static inline void ood_shm_budget_dec(ood_shm_budget_t *b) {
+    if (!b) return;
+    uint32_t cur = atomic_load_explicit(&b->active_procs, memory_order_relaxed);
+    while (cur > 0u) {
+        if (atomic_compare_exchange_weak_explicit(
+                &b->active_procs, &cur, cur - 1u,
+                memory_order_release, memory_order_relaxed)) {
+            break;
+        }
+    }
+}
+
 struct ood_cpu_pool {
     uint32_t          num_threads;
+    uint32_t          alloc_deques;
     uint32_t          num_clusters;
     uint32_t          spin_iters;
     pid_t             owner_pid;
@@ -165,6 +180,7 @@ struct ood_cpu_pool {
     pthread_t        *threads;
     ood_deque_t      *deques;
     ood_cluster_t    *clusters;
+    pthread_mutex_t   dispatch_lock;
 
     /* Current dispatch state (read-only by workers after cluster epoch release) */
     ood_range_fn      cur_fn;
@@ -199,6 +215,8 @@ static inline uint32_t xorshift32(uint32_t *state) {
 }
 
 static void execute_worker_job(ood_cpu_pool_t *pool, uint32_t wid) {
+    ood_cpu_pool_t *prev_pool = t_ood_in_pool;
+    t_ood_in_pool = pool;
     ood_range_fn fn = pool->cur_fn;
     void *ctx = pool->cur_ctx;
     uint32_t nt = pool->cur_active_nt;
@@ -212,6 +230,7 @@ static void execute_worker_job(ood_cpu_pool_t *pool, uint32_t wid) {
         size_t end   = begin + base + (wid < rem ? 1 : 0);
         if (begin < end) fn(wid, begin, end, ctx);
         if (pool->cur_epilogue) pool->cur_epilogue(wid, ctx);
+        t_ood_in_pool = prev_pool;
         return;
     }
 
@@ -284,6 +303,7 @@ static void execute_worker_job(ood_cpu_pool_t *pool, uint32_t wid) {
         atomic_fetch_add_explicit(&pool->stat_steals, local_steals, memory_order_relaxed);
     }
     if (pool->cur_epilogue) pool->cur_epilogue(wid, ctx);
+    t_ood_in_pool = prev_pool;
 }
 
 static void *worker_main(void *arg) {
@@ -332,6 +352,7 @@ static void *worker_main(void *arg) {
 static void ood_cpu_reinit_after_fork(ood_cpu_pool_t *pool) {
     pool->owner_pid = getpid();
     pool->fork_gen  = atomic_load_explicit(&g_ood_fork_gen, memory_order_relaxed);
+    pthread_mutex_init(&pool->dispatch_lock, NULL);
     atomic_init(&pool->active_workers, 0);
     atomic_init(&pool->shutdown, false);
 
@@ -385,10 +406,12 @@ ood_cpu_pool_t *ood_cpu_create(const ood_cpu_config_t *cfg) {
 
     uint32_t ncl = (nt + OOD_CLUSTER_SIZE - 1u) / OOD_CLUSTER_SIZE;
     pool->num_threads  = nt;
+    pool->alloc_deques = nt;
     pool->num_clusters = ncl;
     pool->spin_iters   = spins;
     pool->owner_pid    = getpid();
     pool->fork_gen     = atomic_load_explicit(&g_ood_fork_gen, memory_order_relaxed);
+    pthread_mutex_init(&pool->dispatch_lock, NULL);
     void *shm = mmap(NULL, sizeof(ood_shm_budget_t), PROT_READ | PROT_WRITE,
                      MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     if (shm != MAP_FAILED) {
@@ -407,7 +430,12 @@ ood_cpu_pool_t *ood_cpu_create(const ood_cpu_config_t *cfg) {
 
     size_t cl_bytes = ((size_t)ncl * sizeof(ood_cluster_t) + OOD_CACHELINE_SIZE - 1u) & ~(size_t)(OOD_CACHELINE_SIZE - 1u);
     pool->clusters = (ood_cluster_t *)aligned_alloc(OOD_CACHELINE_SIZE, cl_bytes);
-    if (!pool->clusters) { free(pool); return NULL; }
+    if (!pool->clusters) {
+        pthread_mutex_destroy(&pool->dispatch_lock);
+        if (pool->shm_budget) munmap(pool->shm_budget, sizeof(ood_shm_budget_t));
+        free(pool);
+        return NULL;
+    }
     for (uint32_t c = 0; c < ncl; c++) {
         atomic_init(&pool->clusters[c].epoch, 0);
         atomic_init(&pool->clusters[c].sleeping, 0);
@@ -423,6 +451,8 @@ ood_cpu_pool_t *ood_cpu_create(const ood_cpu_config_t *cfg) {
             pthread_cond_destroy(&pool->clusters[c].wake_cv);
             pthread_mutex_destroy(&pool->clusters[c].wake_mtx);
         }
+        pthread_mutex_destroy(&pool->dispatch_lock);
+        if (pool->shm_budget) munmap(pool->shm_budget, sizeof(ood_shm_budget_t));
         free(pool->clusters);
         free(pool);
         return NULL;
@@ -435,6 +465,8 @@ ood_cpu_pool_t *ood_cpu_create(const ood_cpu_config_t *cfg) {
                 pthread_cond_destroy(&pool->clusters[c].wake_cv);
                 pthread_mutex_destroy(&pool->clusters[c].wake_mtx);
             }
+            pthread_mutex_destroy(&pool->dispatch_lock);
+            if (pool->shm_budget) munmap(pool->shm_budget, sizeof(ood_shm_budget_t));
             free(pool->clusters);
             free(pool);
             return NULL;
@@ -450,12 +482,18 @@ ood_cpu_pool_t *ood_cpu_create(const ood_cpu_config_t *cfg) {
                 pthread_cond_destroy(&pool->clusters[c].wake_cv);
                 pthread_mutex_destroy(&pool->clusters[c].wake_mtx);
             }
+            pthread_mutex_destroy(&pool->dispatch_lock);
+            if (pool->shm_budget) munmap(pool->shm_budget, sizeof(ood_shm_budget_t));
             free(pool->clusters);
             free(pool);
             return NULL;
         }
         for (uint32_t i = 1; i < nt; i++) {
             worker_arg_t *wa = (worker_arg_t *)malloc(sizeof(worker_arg_t));
+            if (!wa) {
+                pool->num_threads = i;
+                break;
+            }
             wa->pool = pool;
             wa->worker_id = i;
             if (pthread_create(&pool->threads[i - 1], NULL, worker_main, wa) != 0) {
@@ -488,9 +526,10 @@ void ood_cpu_destroy(ood_cpu_pool_t *pool) {
             pthread_cond_destroy(&pool->clusters[c].wake_cv);
             pthread_mutex_destroy(&pool->clusters[c].wake_mtx);
         }
+        pthread_mutex_destroy(&pool->dispatch_lock);
     }
     free(pool->threads);
-    for (uint32_t i = 0; i < pool->num_threads; i++) {
+    for (uint32_t i = 0; i < pool->alloc_deques; i++) {
         deque_destroy(&pool->deques[i]);
     }
     free(pool->deques);
@@ -510,6 +549,7 @@ uint32_t ood_cpu_available_threads(const ood_cpu_pool_t *pool) {
     if (!pool->shm_budget) return pool->num_threads;
     uint32_t active = atomic_load_explicit(&pool->shm_budget->active_procs, memory_order_relaxed);
     if (active == 0) return pool->num_threads;
+    if (active >= pool->num_threads) return 1u;
     uint32_t nt = pool->num_threads / (active + 1u);
     return nt > 0 ? nt : 1u;
 }
@@ -523,18 +563,31 @@ ood_status_t ood_cpu_parallel_team(
     if (!pool || !fn) return OOD_ERR_INVALID_ARG;
     ood_cpu_ensure_fork_safe(pool);
 
+    if (t_ood_in_pool == pool) {
+        fn(0, 0, 1, user_ctx);
+        return OOD_OK;
+    }
+
+    pthread_mutex_lock(&pool->dispatch_lock);
     uint32_t nt = (nthreads > 0 && nthreads <= pool->num_threads) ? nthreads : pool->num_threads;
     atomic_fetch_add_explicit(&pool->stat_dispatches, 1, memory_order_relaxed);
     atomic_fetch_add_explicit(&pool->stat_static_hits, 1, memory_order_relaxed);
 
+    pid_t pre_pid = getpid();
     if (pool->shm_budget) {
         atomic_fetch_add_explicit(&pool->shm_budget->active_procs, 1, memory_order_acq_rel);
     }
 
     if (nt <= 1) {
+        ood_cpu_pool_t *prev_pool = t_ood_in_pool;
+        t_ood_in_pool = pool;
         fn(0, 0, 1, user_ctx);
-        if (pool->shm_budget) {
-            atomic_fetch_sub_explicit(&pool->shm_budget->active_procs, 1, memory_order_release);
+        t_ood_in_pool = prev_pool;
+        if (getpid() == pre_pid) {
+            ood_shm_budget_dec(pool->shm_budget);
+            pthread_mutex_unlock(&pool->dispatch_lock);
+        } else {
+            pthread_mutex_init(&pool->dispatch_lock, NULL);
         }
         return OOD_OK;
     }
@@ -561,12 +614,14 @@ ood_status_t ood_cpu_parallel_team(
 
     execute_worker_job(pool, 0);
 
-    while (atomic_load_explicit(&pool->active_workers, memory_order_acquire) != 0) {
-        OOD_CPU_PAUSE();
-    }
-
-    if (pool->shm_budget) {
-        atomic_fetch_sub_explicit(&pool->shm_budget->active_procs, 1, memory_order_release);
+    if (getpid() == pre_pid) {
+        while (atomic_load_explicit(&pool->active_workers, memory_order_acquire) != 0) {
+            OOD_CPU_PAUSE();
+        }
+        ood_shm_budget_dec(pool->shm_budget);
+        pthread_mutex_unlock(&pool->dispatch_lock);
+    } else {
+        pthread_mutex_init(&pool->dispatch_lock, NULL);
     }
     return OOD_OK;
 }
@@ -584,15 +639,26 @@ ood_status_t ood_cpu_parallel_for_ex(
 
     ood_cpu_ensure_fork_safe(pool);
 
+    if (t_ood_in_pool == pool) {
+        atomic_fetch_add_explicit(&pool->stat_dispatches, 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&pool->stat_static_hits, 1, memory_order_relaxed);
+        fn(0, 0, count, user_ctx);
+        if (epilogue) epilogue(0, user_ctx);
+        return OOD_OK;
+    }
+
+    pthread_mutex_lock(&pool->dispatch_lock);
     ood_policy_t policy = opts ? opts->policy : OOD_POLICY_AUTO;
     size_t grain = (opts && opts->grain_size > 0) ? opts->grain_size : 0;
     uint32_t skew = opts ? opts->expected_skew : 1;
 
     atomic_fetch_add_explicit(&pool->stat_dispatches, 1, memory_order_relaxed);
 
+    pid_t pre_pid = getpid();
     uint32_t conc_procs = 1u;
     if (pool->shm_budget) {
         conc_procs = atomic_fetch_add_explicit(&pool->shm_budget->active_procs, 1, memory_order_acq_rel) + 1u;
+        if (conc_procs == 0u) conc_procs = 1u;
     }
 
     uint32_t max_nt = pool->num_threads;
@@ -615,10 +681,16 @@ ood_status_t ood_cpu_parallel_for_ex(
     if (nt <= 1 || count < (size_t)nt * 2u) {
         if (!epilogue || max_nt <= 1) {
             atomic_fetch_add_explicit(&pool->stat_static_hits, 1, memory_order_relaxed);
+            ood_cpu_pool_t *prev_pool = t_ood_in_pool;
+            t_ood_in_pool = pool;
             fn(0, 0, count, user_ctx);
             if (epilogue) epilogue(0, user_ctx);
-            if (pool->shm_budget) {
-                atomic_fetch_sub_explicit(&pool->shm_budget->active_procs, 1, memory_order_release);
+            t_ood_in_pool = prev_pool;
+            if (getpid() == pre_pid) {
+                ood_shm_budget_dec(pool->shm_budget);
+                pthread_mutex_unlock(&pool->dispatch_lock);
+            } else {
+                pthread_mutex_init(&pool->dispatch_lock, NULL);
             }
             return OOD_OK;
         }
@@ -693,11 +765,14 @@ ood_status_t ood_cpu_parallel_for_ex(
     execute_worker_job(pool, 0);
 
     /* Wait for active peer workers to complete */
-    while (atomic_load_explicit(&pool->active_workers, memory_order_acquire) != 0) {
-        OOD_CPU_PAUSE();
-    }
-    if (pool->shm_budget) {
-        atomic_fetch_sub_explicit(&pool->shm_budget->active_procs, 1, memory_order_release);
+    if (getpid() == pre_pid) {
+        while (atomic_load_explicit(&pool->active_workers, memory_order_acquire) != 0) {
+            OOD_CPU_PAUSE();
+        }
+        ood_shm_budget_dec(pool->shm_budget);
+        pthread_mutex_unlock(&pool->dispatch_lock);
+    } else {
+        pthread_mutex_init(&pool->dispatch_lock, NULL);
     }
     return OOD_OK;
 }
@@ -751,6 +826,7 @@ ood_status_t ood_cpu_launch_persistent(
     void              *user_ctx
 ) {
     if (!fn) return OOD_ERR_INVALID_ARG;
+    if (pool) ood_cpu_ensure_fork_safe(pool);
     if (!pool || ood_cpu_num_threads(pool) <= 1) {
         fn(0, 1, user_ctx);
         return OOD_OK;

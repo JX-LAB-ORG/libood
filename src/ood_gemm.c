@@ -6,6 +6,7 @@
  * libood — Super-SIMD AVX-512 8x32 Micro-Kernel + Chase-Lev Dynamic Tile GEMM
  */
 #include "ood_gemm.h"
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -252,18 +253,47 @@ static void microkernel_8x32(int kc, float alpha, const float *pa, const float *
 #endif
 }
 
-/* Thread-local reusable packing scratch to avoid malloc/free per GEMM */
+/* Thread-local reusable packing scratch to avoid malloc/free per GEMM (with thread-exit cleanup) */
+typedef struct {
+    float *packA;
+    float *packB;
+} ood_gemm_tls_pack_t;
+
 static _Thread_local float *t_packA = NULL;
 static _Thread_local float *t_packB = NULL;
+static _Thread_local ood_gemm_tls_pack_t *t_pack_owner = NULL;
+static pthread_key_t  g_gemm_tls_key;
+static pthread_once_t g_gemm_tls_once = PTHREAD_ONCE_INIT;
+
+static void gemm_tls_pack_dtor(void *ptr) {
+    ood_gemm_tls_pack_t *p = (ood_gemm_tls_pack_t *)ptr;
+    if (!p) return;
+    free(p->packA);
+    free(p->packB);
+    free(p);
+}
+
+static void gemm_tls_key_init(void) {
+    pthread_key_create(&g_gemm_tls_key, gemm_tls_pack_dtor);
+}
 
 static int ensure_tls_pack(void) {
+    if (__builtin_expect(t_packA != NULL && t_packB != NULL, 1)) return 1;
+    pthread_once(&g_gemm_tls_once, gemm_tls_key_init);
+    if (!t_pack_owner) {
+        t_pack_owner = (ood_gemm_tls_pack_t *)calloc(1, sizeof(ood_gemm_tls_pack_t));
+        if (!t_pack_owner) return 0;
+        pthread_setspecific(g_gemm_tls_key, t_pack_owner);
+    }
     if (!t_packA) {
         if (posix_memalign((void **)&t_packA, 64, (size_t)OOD_MC * OOD_KC * sizeof(float)) != 0)
             t_packA = NULL;
+        t_pack_owner->packA = t_packA;
     }
     if (!t_packB) {
         if (posix_memalign((void **)&t_packB, 64, (size_t)OOD_KC * OOD_NC * sizeof(float)) != 0)
             t_packB = NULL;
+        t_pack_owner->packB = t_packB;
     }
     return (t_packA != NULL && t_packB != NULL);
 }

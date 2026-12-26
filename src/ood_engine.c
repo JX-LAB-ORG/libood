@@ -68,15 +68,23 @@ typedef struct {
     uint32_t                     rng;
 } eng_deque_t;
 
+#define ENG_LOOP_SLOTS   8u
+#define ENG_SINGLE_SLOTS 64u
+#define ENG_SLOT_READY_BIT (1ULL << 63)
+
 typedef struct {
-    _Atomic uint64_t loop_gen;
-    _Atomic uint32_t init_done;
+    _Alignas(64) _Atomic uint64_t state;
+    long                          incr;
+    bool                          inited;
+    eng_deque_t                   deques[ENG_MAX_THREADS];
+} eng_loop_slot_t;
+
+typedef struct {
+    _Atomic uint64_t region_gen;
     _Atomic uint32_t barrier_count;
     _Atomic uint32_t barrier_sense;
-    _Atomic uint32_t single_claimed;
-    long             incr;
-    bool             active;
-    eng_deque_t      deques[ENG_MAX_THREADS];
+    _Atomic uint64_t single_tag[ENG_SINGLE_SLOTS];
+    eng_loop_slot_t  slots[ENG_LOOP_SLOTS];
 } eng_loop_state_t;
 
 static ood_cpu_pool_t  *g_pool          = NULL;
@@ -84,6 +92,7 @@ static uint32_t         g_max_threads   = 1;
 static int              g_verbose       = 0;
 static int              g_initialized   = 0;
 static pthread_mutex_t  g_crit_mtx      = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t  g_crit_init_mtx = PTHREAD_MUTEX_INITIALIZER;
 static eng_loop_state_t g_loop;
 
 static _Atomic uint64_t g_stat_regions  = 0;
@@ -91,29 +100,20 @@ static _Atomic uint64_t g_stat_loops    = 0;
 static _Atomic uint64_t g_stat_steals   = 0;
 
 typedef struct {
-    _Alignas(64) uintptr_t sp_anchor;
-    uint32_t nthreads;
+    _Alignas(64) uint32_t nthreads;
     int      in_parallel;
-    uint64_t loop_gen;
     uint32_t bar_sense;
+    uint32_t loop_seq;
+    uint32_t single_seq;
+    uint32_t cur_loop_slot;
 } eng_wctx_t;
 
 static eng_wctx_t g_wctx[ENG_MAX_THREADS];
-static _Atomic uint32_t g_active_nt = 1;
+static _Thread_local int32_t t_eng_wid = -1;
 
 static inline uint32_t eng_current_wid(void) {
-    uint32_t nt = atomic_load_explicit(&g_active_nt, memory_order_relaxed);
-    if (nt <= 1) return 0;
-    volatile int marker = 0;
-    uintptr_t sp = (uintptr_t)&marker;
-    for (uint32_t i = 0; i < nt; i++) {
-        uintptr_t a = g_wctx[i].sp_anchor;
-        if (a != 0) {
-            uintptr_t diff = (a > sp) ? (a - sp) : (sp - a);
-            if (diff < (256u * 1024u)) return i;
-        }
-    }
-    return 0;
+    int32_t w = t_eng_wid;
+    return (w >= 0 && (uint32_t)w < ENG_MAX_THREADS) ? (uint32_t)w : 0u;
 }
 
 static void eng_ensure_init(void);
@@ -128,15 +128,39 @@ static inline uint32_t eng_xorshift32(uint32_t *s) {
     return x;
 }
 
-static void eng_deque_init(eng_deque_t *dq, uint32_t cap, uint32_t wid) {
+static int eng_deque_init(eng_deque_t *dq, uint32_t cap, uint32_t wid) {
     uint32_t p2 = 256;
     while (p2 < cap && p2 < (1u << 20)) p2 <<= 1;
     dq->buf  = (eng_chunk_t *)aligned_alloc(64, sizeof(eng_chunk_t) * p2);
+    if (!dq->buf) {
+        dq->cap = 0;
+        dq->mask = 0;
+        return -1;
+    }
     dq->cap  = p2;
     dq->mask = p2 - 1;
     dq->rng  = 0x9E3779B9u ^ (wid * 2654435761u + 1u);
     atomic_init(&dq->top, 0);
     atomic_init(&dq->bottom, 0);
+    return 0;
+}
+
+static int eng_slot_ensure_deques(eng_loop_slot_t *slot, uint32_t nt) {
+    if (slot->inited) return 0;
+    for (uint32_t i = 0; i < g_max_threads; i++) {
+        if (!slot->deques[i].buf) {
+            if (eng_deque_init(&slot->deques[i], 4096, i) != 0) {
+                for (uint32_t j = 0; j < i; j++) {
+                    free(slot->deques[j].buf);
+                    slot->deques[j].buf = NULL;
+                }
+                return -1;
+            }
+        }
+    }
+    (void)nt;
+    slot->inited = true;
+    return 0;
 }
 
 static inline void eng_deque_reset(eng_deque_t *dq) {
@@ -192,17 +216,21 @@ static pthread_once_t g_eng_atfork_once = PTHREAD_ONCE_INIT;
 
 static void eng_atfork_child(void) {
     pthread_mutex_init(&g_crit_mtx, NULL);
-    atomic_store_explicit(&g_active_nt, 1, memory_order_relaxed);
+    pthread_mutex_init(&g_crit_init_mtx, NULL);
+    t_eng_wid = -1;
     memset(g_wctx, 0, sizeof(g_wctx));
-    atomic_store_explicit(&g_loop.loop_gen, 0, memory_order_relaxed);
-    atomic_store_explicit(&g_loop.init_done, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_loop.region_gen, 0, memory_order_relaxed);
     atomic_store_explicit(&g_loop.barrier_count, 0, memory_order_relaxed);
     atomic_store_explicit(&g_loop.barrier_sense, 0, memory_order_relaxed);
-    atomic_store_explicit(&g_loop.single_claimed, 0, memory_order_relaxed);
-    g_loop.active = false;
-    if (g_initialized) {
-        for (uint32_t i = 0; i < g_max_threads; i++) {
-            if (g_loop.deques[i].buf) eng_deque_reset(&g_loop.deques[i]);
+    for (uint32_t s = 0; s < ENG_SINGLE_SLOTS; s++) {
+        atomic_store_explicit(&g_loop.single_tag[s], 0, memory_order_relaxed);
+    }
+    for (uint32_t s = 0; s < ENG_LOOP_SLOTS; s++) {
+        atomic_store_explicit(&g_loop.slots[s].state, 0, memory_order_relaxed);
+        if (g_initialized && g_loop.slots[s].inited) {
+            for (uint32_t i = 0; i < g_max_threads; i++) {
+                if (g_loop.slots[s].deques[i].buf) eng_deque_reset(&g_loop.slots[s].deques[i]);
+            }
         }
     }
     /* g_pool itself is fork-safe and retains its MAP_SHARED cross-process core budget */
@@ -229,14 +257,17 @@ static void eng_init_once_fn(void) {
     g_max_threads = ood_cpu_num_threads(g_pool);
     if (g_max_threads > ENG_MAX_THREADS) g_max_threads = ENG_MAX_THREADS;
 
-    atomic_init(&g_loop.loop_gen, 0);
-    atomic_init(&g_loop.init_done, 0);
+    atomic_init(&g_loop.region_gen, 0);
     atomic_init(&g_loop.barrier_count, 0);
     atomic_init(&g_loop.barrier_sense, 0);
-    atomic_init(&g_loop.single_claimed, 0);
-    for (uint32_t i = 0; i < g_max_threads; i++) {
-        eng_deque_init(&g_loop.deques[i], 8192, i);
+    for (uint32_t s = 0; s < ENG_SINGLE_SLOTS; s++) {
+        atomic_init(&g_loop.single_tag[s], 0);
     }
+    for (uint32_t s = 0; s < ENG_LOOP_SLOTS; s++) {
+        atomic_init(&g_loop.slots[s].state, 0);
+        g_loop.slots[s].inited = false;
+    }
+    (void)eng_slot_ensure_deques(&g_loop.slots[0], g_max_threads);
     __atomic_store_n(&g_initialized, 1, __ATOMIC_RELEASE);
 }
 
@@ -265,9 +296,13 @@ static void eng_dtor(void) {
                 (unsigned long long)atomic_load(&g_stat_steals));
     }
     if (g_pool) { ood_cpu_destroy(g_pool); g_pool = NULL; }
-    for (uint32_t i = 0; i < g_max_threads; i++) {
-        free(g_loop.deques[i].buf);
-        g_loop.deques[i].buf = NULL;
+    for (uint32_t s = 0; s < ENG_LOOP_SLOTS; s++) {
+        if (!g_loop.slots[s].inited) continue;
+        for (uint32_t i = 0; i < g_max_threads; i++) {
+            free(g_loop.slots[s].deques[i].buf);
+            g_loop.slots[s].deques[i].buf = NULL;
+        }
+        g_loop.slots[s].inited = false;
     }
     g_initialized = 0;
 }
@@ -278,22 +313,25 @@ typedef struct {
     void (*fn)(void *);
     void  *data;
     uint32_t nthreads;
+    uint32_t init_loop_seq;
 } eng_par_ctx_t;
 
 static void eng_par_worker(uint32_t wid, size_t begin, size_t end, void *vctx) {
     (void)begin; (void)end;
     eng_par_ctx_t *pc = (eng_par_ctx_t *)vctx;
     if (wid >= pc->nthreads) return;
-    volatile int anchor = 0;
-    g_wctx[wid].sp_anchor   = (uintptr_t)&anchor;
-    g_wctx[wid].nthreads    = pc->nthreads;
-    g_wctx[wid].in_parallel = 1;
-    g_wctx[wid].loop_gen    = atomic_load_explicit(&g_loop.loop_gen, memory_order_acquire);
-    g_wctx[wid].bar_sense   = atomic_load_explicit(&g_loop.barrier_sense, memory_order_acquire);
+    int32_t prev_wid = t_eng_wid;
+    t_eng_wid = (int32_t)wid;
+    g_wctx[wid].nthreads      = pc->nthreads;
+    g_wctx[wid].in_parallel   = 1;
+    g_wctx[wid].bar_sense     = atomic_load_explicit(&g_loop.barrier_sense, memory_order_acquire);
+    g_wctx[wid].loop_seq      = pc->init_loop_seq;
+    g_wctx[wid].single_seq    = 0;
+    g_wctx[wid].cur_loop_slot = 0;
     pc->fn(pc->data);
-    g_wctx[wid].in_parallel = 0;
-    g_wctx[wid].nthreads    = 1;
-    g_wctx[wid].sp_anchor   = 0;
+    g_wctx[wid].in_parallel   = 0;
+    g_wctx[wid].nthreads      = 1;
+    t_eng_wid = prev_wid;
 }
 
 void GOMP_parallel(void (*fn)(void *), void *data, unsigned num_threads, unsigned int flags) {
@@ -313,14 +351,11 @@ void GOMP_parallel(void (*fn)(void *), void *data, unsigned num_threads, unsigne
         fn(data);
         return;
     }
-    atomic_store_explicit(&g_active_nt, nt, memory_order_release);
 
-    atomic_store_explicit(&g_loop.init_done, 0, memory_order_relaxed);
     atomic_store_explicit(&g_loop.barrier_count, 0, memory_order_relaxed);
-    atomic_store_explicit(&g_loop.single_claimed, 0, memory_order_relaxed);
-    atomic_fetch_add_explicit(&g_loop.loop_gen, 1, memory_order_release);
+    atomic_fetch_add_explicit(&g_loop.region_gen, 1, memory_order_release);
 
-    eng_par_ctx_t pc = { .fn = fn, .data = data, .nthreads = nt };
+    eng_par_ctx_t pc = { .fn = fn, .data = data, .nthreads = nt, .init_loop_seq = 0 };
     ood_cpu_parallel_team(g_pool, nt, eng_par_worker, &pc);
 }
 
@@ -332,8 +367,6 @@ void GOMP_barrier(void) {
     g_wctx[wid].bar_sense = my_sense;
     if (atomic_fetch_add_explicit(&g_loop.barrier_count, 1, memory_order_acq_rel) == nt - 1u) {
         atomic_store_explicit(&g_loop.barrier_count, 0, memory_order_relaxed);
-        atomic_store_explicit(&g_loop.init_done, 0, memory_order_relaxed);
-        atomic_store_explicit(&g_loop.single_claimed, 0, memory_order_relaxed);
         atomic_store_explicit(&g_loop.barrier_sense, my_sense, memory_order_release);
     } else {
         while (atomic_load_explicit(&g_loop.barrier_sense, memory_order_acquire) != my_sense) {
@@ -344,11 +377,36 @@ void GOMP_barrier(void) {
 
 void GOMP_critical_start(void) { pthread_mutex_lock(&g_crit_mtx); }
 void GOMP_critical_end(void)   { pthread_mutex_unlock(&g_crit_mtx); }
-void GOMP_critical_name_start(void **pptr) { (void)pptr; pthread_mutex_lock(&g_crit_mtx); }
-void GOMP_critical_name_end(void **pptr)   { (void)pptr; pthread_mutex_unlock(&g_crit_mtx); }
+
+static pthread_mutex_t *eng_named_crit_get(void **pptr) {
+    if (!pptr) return &g_crit_mtx;
+    pthread_mutex_t *m = (pthread_mutex_t *)__atomic_load_n(pptr, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(m != NULL, 1)) return m;
+    pthread_mutex_lock(&g_crit_init_mtx);
+    m = (pthread_mutex_t *)*pptr;
+    if (!m) {
+        m = (pthread_mutex_t *)calloc(1, sizeof(pthread_mutex_t));
+        if (m) {
+            pthread_mutex_init(m, NULL);
+            __atomic_store_n(pptr, m, __ATOMIC_RELEASE);
+        }
+    }
+    pthread_mutex_unlock(&g_crit_init_mtx);
+    return m ? m : &g_crit_mtx;
+}
+
+void GOMP_critical_name_start(void **pptr) { pthread_mutex_lock(eng_named_crit_get(pptr)); }
+void GOMP_critical_name_end(void **pptr)   { pthread_mutex_unlock(eng_named_crit_get(pptr)); }
 
 bool GOMP_single_start(void) {
-    return atomic_exchange_explicit(&g_loop.single_claimed, 1, memory_order_acq_rel) == 0;
+    uint32_t wid = eng_current_wid();
+    uint32_t nt  = g_wctx[wid].nthreads;
+    if (nt <= 1) return true;
+    uint32_t seq = g_wctx[wid].single_seq++;
+    uint64_t rgen = atomic_load_explicit(&g_loop.region_gen, memory_order_acquire);
+    uint64_t tag  = (rgen << 24) | (uint64_t)(seq + 1u);
+    return atomic_exchange_explicit(&g_loop.single_tag[seq & (ENG_SINGLE_SLOTS - 1u)],
+                                    tag, memory_order_acq_rel) != tag;
 }
 
 int omp_get_thread_num(void)  { return (int)eng_current_wid(); }
@@ -367,10 +425,13 @@ void omp_set_num_threads(int n) {
 static bool eng_loop_next_common(long *istart, long *iend) {
     uint32_t wid = eng_current_wid();
     uint32_t nt  = g_wctx[wid].nthreads ? g_wctx[wid].nthreads : 1u;
+    uint32_t sidx = g_wctx[wid].cur_loop_slot & (ENG_LOOP_SLOTS - 1u);
+    eng_loop_slot_t *slot = &g_loop.slots[sidx];
+    if (!slot->inited || !slot->deques[wid].buf) return false;
     eng_chunk_t ch;
 
     /* 1. Zero-contention local LIFO pop */
-    if (eng_deque_pop(&g_loop.deques[wid], &ch)) {
+    if (eng_deque_pop(&slot->deques[wid], &ch)) {
         *istart = ch.start;
         *iend   = ch.end;
         return true;
@@ -378,11 +439,11 @@ static bool eng_loop_next_common(long *istart, long *iend) {
 
     /* 2. Local deque dry -> FIFO steal from peer workers */
     if (nt > 1) {
-        uint32_t start = eng_xorshift32(&g_loop.deques[wid].rng) % nt;
+        uint32_t start = eng_xorshift32(&slot->deques[wid].rng) % nt;
         for (uint32_t i = 0; i < nt; i++) {
             uint32_t victim = (start + i) % nt;
             if (victim == wid) continue;
-            if (eng_deque_steal(&g_loop.deques[victim], &ch)) {
+            if (eng_deque_steal(&slot->deques[victim], &ch)) {
                 atomic_fetch_add_explicit(&g_stat_steals, 1, memory_order_relaxed);
                 *istart = ch.start;
                 *iend   = ch.end;
@@ -393,10 +454,11 @@ static bool eng_loop_next_common(long *istart, long *iend) {
     return false;
 }
 
-static void eng_partition_loop_deques(uint32_t nt, long start, long end, long incr, long chunk_size) {
+static void eng_partition_loop_deques(eng_loop_slot_t *slot, uint32_t nt, long start, long end, long incr, long chunk_size) {
     atomic_fetch_add_explicit(&g_stat_loops, 1, memory_order_relaxed);
-    g_loop.incr = incr;
-    for (uint32_t i = 0; i < nt; i++) eng_deque_reset(&g_loop.deques[i]);
+    if (eng_slot_ensure_deques(slot, nt) != 0) return;
+    slot->incr = incr;
+    for (uint32_t i = 0; i < nt; i++) eng_deque_reset(&slot->deques[i]);
     if (incr == 0) return;
 
     long total_iters = 0;
@@ -414,7 +476,7 @@ static void eng_partition_loop_deques(uint32_t nt, long start, long end, long in
         cs = total_iters / (long)(nt * 32u);
         if (cs < 1) cs = 1;
     }
-    long max_chunks = (long)nt * (long)(g_loop.deques[0].cap - 2u);
+    long max_chunks = (long)nt * (long)(slot->deques[0].cap - 2u);
     if ((total_iters + cs - 1) / cs > max_chunks) {
         cs = (total_iters + max_chunks - 1) / max_chunks;
     }
@@ -431,29 +493,47 @@ static void eng_partition_loop_deques(uint32_t nt, long start, long end, long in
         } else {
             if (ch.end < end) ch.end = end;
         }
-        eng_deque_push(&g_loop.deques[owner], ch);
+        eng_deque_push(&slot->deques[owner], ch);
     }
 }
 
 static bool eng_loop_start_common(long start, long end, long incr, long chunk_size,
                                   long *istart, long *iend) {
-    uint32_t nt = g_wctx[eng_current_wid()].nthreads ? g_wctx[eng_current_wid()].nthreads : 1u;
+    uint32_t wid = eng_current_wid();
+    uint32_t nt  = g_wctx[wid].nthreads ? g_wctx[wid].nthreads : 1u;
     if (nt <= 1) {
-        if (g_loop.deques[0].buf) eng_deque_reset(&g_loop.deques[0]);
+        g_wctx[wid].cur_loop_slot = 0;
+        if (g_loop.slots[0].inited && g_loop.slots[0].deques[0].buf) {
+            eng_deque_reset(&g_loop.slots[0].deques[0]);
+        }
         if ((incr > 0 && start >= end) || (incr < 0 && start <= end) || incr == 0) return false;
         *istart = start; *iend = end;
         return true;
     }
 
-    /* First thread to reach this loop partitions chunks into per-worker Chase-Lev deques */
-    uint32_t expected = 0;
-    if (atomic_compare_exchange_strong_explicit(
-            &g_loop.init_done, &expected, 1, memory_order_acq_rel, memory_order_acquire)) {
-        eng_partition_loop_deques(nt, start, end, incr, chunk_size);
-        atomic_store_explicit(&g_loop.init_done, 2, memory_order_release);
-    } else {
-        while (atomic_load_explicit(&g_loop.init_done, memory_order_acquire) < 2) {
+    uint32_t seq  = g_wctx[wid].loop_seq++;
+    uint32_t sidx = seq & (ENG_LOOP_SLOTS - 1u);
+    g_wctx[wid].cur_loop_slot = sidx;
+    eng_loop_slot_t *slot = &g_loop.slots[sidx];
+
+    uint64_t rgen       = atomic_load_explicit(&g_loop.region_gen, memory_order_acquire);
+    uint64_t want_init  = (rgen << 24) | (uint64_t)(seq + 1u);
+    uint64_t want_ready = want_init | ENG_SLOT_READY_BIT;
+
+    /* First thread to reach this loop seq partitions chunks into this slot's Chase-Lev deques */
+    for (;;) {
+        uint64_t cur = atomic_load_explicit(&slot->state, memory_order_acquire);
+        if (cur == want_ready) break;
+        if (cur == want_init) {
             ENG_PAUSE();
+            continue;
+        }
+        if (atomic_compare_exchange_strong_explicit(
+                &slot->state, &cur, want_init,
+                memory_order_acq_rel, memory_order_acquire)) {
+            eng_partition_loop_deques(slot, nt, start, end, incr, chunk_size);
+            atomic_store_explicit(&slot->state, want_ready, memory_order_release);
+            break;
         }
     }
 
@@ -474,18 +554,17 @@ static void eng_parallel_loop_common(void (*fn)(void *), void *data, unsigned nu
     }
     uint32_t cwid = eng_current_wid();
     if (nt <= 1 || g_wctx[cwid].in_parallel) {
-        eng_partition_loop_deques(1, start, end, incr, chunk_size);
+        g_wctx[cwid].cur_loop_slot = 0;
+        eng_partition_loop_deques(&g_loop.slots[0], 1, start, end, incr, chunk_size);
         fn(data);
         return;
     }
-    atomic_store_explicit(&g_active_nt, nt, memory_order_release);
-    eng_partition_loop_deques(nt, start, end, incr, chunk_size);
-    atomic_store_explicit(&g_loop.init_done, 2, memory_order_release);
+    uint64_t rgen = atomic_fetch_add_explicit(&g_loop.region_gen, 1, memory_order_acq_rel) + 1u;
+    eng_partition_loop_deques(&g_loop.slots[0], nt, start, end, incr, chunk_size);
+    atomic_store_explicit(&g_loop.slots[0].state, ((rgen << 24) | 1u) | ENG_SLOT_READY_BIT, memory_order_release);
     atomic_store_explicit(&g_loop.barrier_count, 0, memory_order_relaxed);
-    atomic_store_explicit(&g_loop.single_claimed, 0, memory_order_relaxed);
-    atomic_fetch_add_explicit(&g_loop.loop_gen, 1, memory_order_release);
 
-    eng_par_ctx_t pc = { .fn = fn, .data = data, .nthreads = nt };
+    eng_par_ctx_t pc = { .fn = fn, .data = data, .nthreads = nt, .init_loop_seq = 1 };
     ood_cpu_parallel_team(g_pool, nt, eng_par_worker, &pc);
 }
 
@@ -715,6 +794,22 @@ static void __attribute__((used, noreturn)) ood_engine_main(int argc, char **arg
         } else if (strcmp(argv[argi], "--vk") == 0) {
             setenv("OOD_VK_SANDBOX", "1", 1);
             argi++;
+        } else if (strcmp(argv[argi], "--help") == 0 || strcmp(argv[argi], "-h") == 0) {
+            printf("Usage: libood_engine.so [options] <target_binary> [args...]\n"
+                   "Options:\n"
+                   "  --load, -l          Direct user-space ELF64 loader (default)\n"
+                   "  --preload           Fallback LD_PRELOAD execvp launcher\n"
+                   "  --shell, -s         Start an interactive libood-accelerated shell\n"
+                   "  --threads=N         Set max worker threads\n"
+                   "  --pin / --no-pin    Enable or disable SMT core pinning\n"
+                   "  --fakecpu[=N]       Virtualize reported CPU core count\n"
+                   "  --fakegpu[=N]       Virtualize GPU/BLAS library discovery\n"
+                   "  --gemm=MODE         Set GEMM acceleration mode (0=fp32,1=auto,2=dual_i8,3=q4)\n"
+                   "  --verbose, -v       Print engine telemetry on stderr\n"
+                   "  --version           Print version, ABI, and CPU topology\n"
+                   "  --help, -h          Show this help message\n");
+            fflush(stdout);
+            _exit(0);
         } else if (strcmp(argv[argi], "--version") == 0) {
             ood_smt_topology_t topo;
             ood_smt_detect(&topo);

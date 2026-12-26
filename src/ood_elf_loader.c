@@ -485,10 +485,12 @@ static ssize_t ood_passthrough_readlinkat_chk(int dirfd, const char *path, char 
 }
 
 static char *ood_passthrough_realpath(const char *path, char *resolved_path) {
-    if (ood_is_proc_self_exe(path) && g_target_realpath_len > 0 && resolved_path != NULL) {
+    if (ood_is_proc_self_exe(path) && g_target_realpath_len > 0) {
         atomic_fetch_add_explicit(&g_stat_proc_exe_virt, 1, memory_order_relaxed);
-        ood_raw_memcpy(resolved_path, g_target_realpath, g_target_realpath_len + 1u);
-        return resolved_path;
+        char *dst = resolved_path ? resolved_path : (char *)malloc(g_target_realpath_len + 1u);
+        if (!dst) return NULL;
+        ood_raw_memcpy(dst, g_target_realpath, g_target_realpath_len + 1u);
+        return dst;
     }
     return g_host_realpath(path, resolved_path);
 }
@@ -597,7 +599,9 @@ static int ood_passthrough_pthread_mutex_lock(void *mtx) {
 
 
 static int ood_passthrough_pthread_setname_np(unsigned long thr, const char *name) {
-    ood_apply_smt_pin_for_name(name);
+    if (thr == (unsigned long)pthread_self()) {
+        ood_apply_smt_pin_for_name(name);
+    }
     return g_host_pthread_setname_np(thr, name);
 }
 
@@ -781,11 +785,21 @@ static inline void ood_bcache_pause(void) {
 }
 
 static pthread_once_t g_bcache_atfork_once = PTHREAD_ONCE_INIT;
+static void ood_bcache_atfork_prepare(void) {
+    uint32_t spins = 0;
+    while (atomic_exchange_explicit(&g_bcache_lock, 1, memory_order_acquire) != 0) {
+        if (++spins > 2048u) { sched_yield(); spins = 0; }
+        else ood_bcache_pause();
+    }
+}
+static void ood_bcache_atfork_parent(void) {
+    atomic_store_explicit(&g_bcache_lock, 0, memory_order_release);
+}
 static void ood_bcache_atfork_child(void) {
     atomic_store_explicit(&g_bcache_lock, 0, memory_order_relaxed);
 }
 static void ood_bcache_register_atfork(void) {
-    pthread_atfork(NULL, NULL, ood_bcache_atfork_child);
+    pthread_atfork(ood_bcache_atfork_prepare, ood_bcache_atfork_parent, ood_bcache_atfork_child);
 }
 
 static inline void ood_bcache_lock_acquire(void) {
@@ -887,9 +901,47 @@ static ood_bcache_obj_t *ood_bcache_build_obj(const float *B, int K, int N, int 
     return obj;
 }
 
+typedef struct {
+    ood_bcache_l0_slot_t slots[OOD_BCACHE_L0_SLOTS];
+    int8_t              *a_hi;
+    int8_t              *a_lo;
+    size_t               a_cap;
+} ood_bcache_tls_t;
+
+static pthread_key_t  g_bcache_tls_key;
+static pthread_once_t g_bcache_tls_once = PTHREAD_ONCE_INIT;
+static __thread ood_bcache_tls_t *t_bcache_tls = NULL;
+
+static void ood_bcache_tls_dtor(void *ptr) {
+    ood_bcache_tls_t *t = (ood_bcache_tls_t *)ptr;
+    if (!t) return;
+    for (int i = 0; i < OOD_BCACHE_L0_SLOTS; i++) {
+        if (t->slots[i].obj) ood_bcache_release(t->slots[i].obj);
+    }
+    free(t->a_hi);
+    free(t->a_lo);
+    free(t);
+}
+
+static void ood_bcache_tls_key_init(void) {
+    pthread_key_create(&g_bcache_tls_key, ood_bcache_tls_dtor);
+}
+
+static ood_bcache_tls_t *ood_bcache_get_tls(void) {
+    if (__builtin_expect(t_bcache_tls != NULL, 1)) return t_bcache_tls;
+    pthread_once(&g_bcache_tls_once, ood_bcache_tls_key_init);
+    ood_bcache_tls_t *t = (ood_bcache_tls_t *)calloc(1, sizeof(ood_bcache_tls_t));
+    if (!t) return NULL;
+    pthread_setspecific(g_bcache_tls_key, t);
+    t_bcache_tls = t;
+    return t;
+}
+
 /* Lock-free TLS L0 lookup -> Refcounted L1 lookup -> Out-of-lock build & insert (64-128 core safe) */
 static ood_bcache_obj_t *ood_bcache_lookup_tls_l0(const float *B, int K, int N, int ldb, uint64_t ck, int mode, ood_gemm_trans_t tb) {
-    static __thread ood_bcache_l0_slot_t tls_l0[OOD_BCACHE_L0_SLOTS];
+    ood_bcache_tls_t *btls = ood_bcache_get_tls();
+    if (!btls) return NULL;
+    ood_bcache_l0_slot_t *tls_l0 = btls->slots;
     static __thread uint64_t             tls_l0_tick = 1;
     static __thread uint64_t             tls_seen_evict_gen = 0;
 
@@ -1041,18 +1093,22 @@ static void ood_gemm_dispatch_cabi(
     float sb_hi = bobj->s_hi;
     float sb_lo = bobj->s_lo;
 
-    /* Thread-local reusable A quantization scratch (zero per-call malloc/page-fault) */
-    static __thread int8_t *tls_a_hi = NULL;
-    static __thread int8_t *tls_a_lo = NULL;
-    static __thread size_t  tls_a_cap = 0;
-    size_t a_elems = (size_t)M * (size_t)K;
-    if (a_elems > tls_a_cap) {
-        free(tls_a_hi); free(tls_a_lo);
-        size_t cap = (a_elems + 63u) & ~(size_t)63u;
-        tls_a_hi = (int8_t *)aligned_alloc(64, cap);
-        tls_a_lo = (int8_t *)aligned_alloc(64, cap);
-        tls_a_cap = (tls_a_hi && tls_a_lo) ? cap : 0;
+    /* Thread-local reusable A quantization scratch (freed automatically on thread exit) */
+    ood_bcache_tls_t *btls = ood_bcache_get_tls();
+    if (!btls) {
+        ood_gemm_f32(pool, ta, tb, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc);
+        return;
     }
+    size_t a_elems = (size_t)M * (size_t)K;
+    if (a_elems > btls->a_cap) {
+        free(btls->a_hi); free(btls->a_lo);
+        size_t cap = (a_elems + 63u) & ~(size_t)63u;
+        btls->a_hi = (int8_t *)aligned_alloc(64, cap);
+        btls->a_lo = (int8_t *)aligned_alloc(64, cap);
+        btls->a_cap = (btls->a_hi && btls->a_lo) ? cap : 0;
+    }
+    int8_t *tls_a_hi = btls->a_hi;
+    int8_t *tls_a_lo = btls->a_lo;
     if (!tls_a_hi || !tls_a_lo) {
         ood_gemm_f32(pool, ta, tb, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc);
         return;
@@ -2101,13 +2157,15 @@ static int ood_map_elf_image(const char *path, ood_loaded_elf_t *out, bool scan_
     }
     if (memcmp(ehdr.e_ident, ELFMAG, SELFMAG) != 0 ||
         ehdr.e_ident[EI_CLASS] != ELFCLASS64 ||
-        ehdr.e_machine != OOD_ELF_MACHINE) {
+        ehdr.e_machine != OOD_ELF_MACHINE ||
+        ehdr.e_phnum == 0 ||
+        ehdr.e_phentsize != sizeof(Elf64_Phdr)) {
         fprintf(stderr, "ood_elf_loader: unsupported ELF format (%s)\n", path);
         close(fd);
         return -1;
     }
 
-    size_t phdr_sz = (size_t)ehdr.e_phnum * (size_t)ehdr.e_phentsize;
+    size_t phdr_sz = (size_t)ehdr.e_phnum * sizeof(Elf64_Phdr);
     Elf64_Phdr *phdrs = (Elf64_Phdr *)malloc(phdr_sz);
     if (!phdrs) { close(fd); return -1; }
     if (pread(fd, phdrs, phdr_sz, (off_t)ehdr.e_phoff) != (ssize_t)phdr_sz) {
@@ -2122,8 +2180,16 @@ static int ood_map_elf_image(const char *path, ood_loaded_elf_t *out, bool scan_
     size_t   relro_sz = 0;
     for (uint16_t i = 0; i < ehdr.e_phnum; i++) {
         if (phdrs[i].p_type == PT_LOAD) {
+            if (phdrs[i].p_filesz > phdrs[i].p_memsz ||
+                phdrs[i].p_vaddr + phdrs[i].p_memsz < phdrs[i].p_vaddr) {
+                fprintf(stderr, "ood_elf_loader: malformed PT_LOAD segment in %s\n", path);
+                free(phdrs); close(fd); return -1;
+            }
             uint64_t seg_lo = PAGE_DOWN(phdrs[i].p_vaddr);
             uint64_t seg_hi = PAGE_UP(phdrs[i].p_vaddr + phdrs[i].p_memsz);
+            if (seg_hi < seg_lo) {
+                free(phdrs); close(fd); return -1;
+            }
             if (seg_lo < min_va) min_va = seg_lo;
             if (seg_hi > max_va) max_va = seg_hi;
         } else if (phdrs[i].p_type == PT_DYNAMIC) {
@@ -2237,9 +2303,9 @@ static int ood_map_elf_image(const char *path, ood_loaded_elf_t *out, bool scan_
                 free(phdrs); close(fd); return -1;
             }
         } else {
-            if (mmap(seg_addr, seg_map_sz, PROT_READ | PROT_WRITE,
-                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) {
-                perror("ood_elf_loader: mmap segment");
+            /* Enable RW on the reserved ET_DYN span without MAP_FIXED zeroing overlapping 4KB pages */
+            if (mprotect(seg_addr, seg_map_sz, PROT_READ | PROT_WRITE) != 0) {
+                perror("ood_elf_loader: mprotect ET_DYN segment RW");
                 (void)munmap(base_mem, total_span);
                 free(phdrs); close(fd); return -1;
             }
@@ -2258,6 +2324,13 @@ static int ood_map_elf_image(const char *path, ood_loaded_elf_t *out, bool scan_
                 ssize_t n = pread(fd, dst, left, off);
                 if (n <= 0) {
                     fprintf(stderr, "ood_elf_loader: short pread on segment %u\n", i);
+                    if (ehdr.e_type == ET_DYN && base_mem) {
+                        (void)munmap(base_mem, total_span);
+                    } else {
+                        for (size_t m = 0; m < mapped_cnt; m++) {
+                            (void)munmap((void *)(uintptr_t)mapped_lo[m], (size_t)(mapped_hi[m] - mapped_lo[m]));
+                        }
+                    }
                     free(phdrs); close(fd); return -1;
                 }
                 dst  += (size_t)n;
@@ -2275,13 +2348,38 @@ static int ood_map_elf_image(const char *path, ood_loaded_elf_t *out, bool scan_
             ood_scan_exec_segment((const uint8_t *)(load_bias + (uintptr_t)phdrs[i].p_vaddr),
                                   (size_t)phdrs[i].p_filesz, out);
         }
+    }
 
+    /* Pass 2: apply final segment permissions after all PT_LOAD data is copied */
+    for (uint16_t i = 0; i < ehdr.e_phnum; i++) {
+        if (phdrs[i].p_type != PT_LOAD || phdrs[i].p_memsz == 0) continue;
+        uint64_t seg_va_lo  = PAGE_DOWN(phdrs[i].p_vaddr);
+        uint64_t seg_va_hi  = PAGE_UP(phdrs[i].p_vaddr + phdrs[i].p_memsz);
+        size_t   seg_map_sz = (size_t)(seg_va_hi - seg_va_lo);
+        void    *seg_addr   = (void *)(load_bias + (uintptr_t)seg_va_lo);
         int prot = 0;
         if (phdrs[i].p_flags & PF_R) prot |= PROT_READ;
         if ((phdrs[i].p_flags & PF_W) || keep_writable) prot |= PROT_WRITE;
         if (phdrs[i].p_flags & PF_X) prot |= PROT_EXEC;
+        for (uint16_t j = 0; j < ehdr.e_phnum; j++) {
+            if (j == i || phdrs[j].p_type != PT_LOAD || phdrs[j].p_memsz == 0) continue;
+            uint64_t jlo = PAGE_DOWN(phdrs[j].p_vaddr);
+            uint64_t jhi = PAGE_UP(phdrs[j].p_vaddr + phdrs[j].p_memsz);
+            if (jlo < seg_va_hi && jhi > seg_va_lo) {
+                if (phdrs[j].p_flags & PF_R) prot |= PROT_READ;
+                if ((phdrs[j].p_flags & PF_W) || keep_writable) prot |= PROT_WRITE;
+                if (phdrs[j].p_flags & PF_X) prot |= PROT_EXEC;
+            }
+        }
         if (mprotect(seg_addr, seg_map_sz, prot) != 0) {
             perror("ood_elf_loader: mprotect");
+            if (ehdr.e_type == ET_DYN && base_mem) {
+                (void)munmap(base_mem, total_span);
+            } else {
+                for (size_t m = 0; m < mapped_cnt; m++) {
+                    (void)munmap((void *)(uintptr_t)mapped_lo[m], (size_t)(mapped_hi[m] - mapped_lo[m]));
+                }
+            }
             free(phdrs); close(fd); return -1;
         }
     }
@@ -2669,7 +2767,9 @@ void __attribute__((noreturn)) ood_elf_load_and_jump(int target_argc, char **tar
 
     uint8_t *sp = stack_mem + stack_sz - 64;
     uint8_t *rand_ptr = sp - 16;
-    for (int i = 0; i < 16; i++) rand_ptr[i] = (uint8_t)(0xA5u ^ (i * 37u) ^ (unsigned)getpid());
+    if (syscall(SYS_getrandom, rand_ptr, 16, 0) != 16) {
+        for (int i = 0; i < 16; i++) rand_ptr[i] = (uint8_t)(0xA5u ^ (i * 37u) ^ (unsigned)getpid());
+    }
     sp = (uint8_t *)((uintptr_t)rand_ptr & ~15ull);
 
     unsigned long host_hwcap  = getauxval(AT_HWCAP);
@@ -2782,7 +2882,9 @@ void __attribute__((noreturn)) ood_elf_exec_stream(const ood_page_provider_t *pr
 
     uint8_t *sp = stack_mem + stack_sz - 64;
     uint8_t *rand_ptr = sp - 16;
-    for (int i = 0; i < 16; i++) rand_ptr[i] = (uint8_t)(0x5Au ^ (i * 29u) ^ (unsigned)getpid());
+    if (syscall(SYS_getrandom, rand_ptr, 16, 0) != 16) {
+        for (int i = 0; i < 16; i++) rand_ptr[i] = (uint8_t)(0x5Au ^ (i * 29u) ^ (unsigned)getpid());
+    }
     sp = (uint8_t *)((uintptr_t)rand_ptr & ~15ull);
 
     const char *vname = (provider && provider->virtual_name) ? provider->virtual_name : "stream://elf";

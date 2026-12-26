@@ -681,14 +681,32 @@ static inline void ood_rob_execute(ood_cpu_pool_t *pool, ood_rob_t *rob, uint64_
     if (min_win > epoch_win) min_win = epoch_win;
     size_t max_slice = (size_t)((epoch_win + nt - 1u) / nt) + 1u;
 
+    int oom_fallback = 0;
     for (uint32_t w = 0; w < nt; w++) {
-        if (ood_rob_ensure_worker_buf(rob, w, max_slice) != 0) return;
+        if (ood_rob_ensure_worker_buf(rob, w, max_slice) != 0) {
+            oom_fallback = 1;
+            break;
+        }
     }
 
     size_t pc_bytes = (sizeof(ood_rob_persist_ctx_t) + 63u) & ~(size_t)63u;
-    ood_rob_persist_ctx_t *pc = (ood_rob_persist_ctx_t *)aligned_alloc(64, pc_bytes);
-    if (pc) memset(pc, 0, pc_bytes);
-    if (!pc) return;
+    ood_rob_persist_ctx_t *pc = oom_fallback ? NULL : (ood_rob_persist_ctx_t *)aligned_alloc(64, pc_bytes);
+    if (pc) {
+        memset(pc, 0, pc_bytes);
+    } else {
+        /* OOM fallback: complete remaining ops sequentially so callers never lose work */
+        for (uint64_t seq = OOD_ROB_PROBE_OPS; seq < total_ops; seq++) {
+            op_fn(seq, &dctx, user_arg);
+        }
+        if (out_stats) {
+            out_stats->total_ops          = total_ops;
+            out_stats->committed_spec     = total_ops;
+            out_stats->squashes           = 0;
+            out_stats->squash_rate        = 0.0;
+            out_stats->bypassed_to_direct = 1;
+        }
+        return;
+    }
 
     rob->gen++;
     if (rob->gen == 0) {

@@ -28,6 +28,17 @@ static pthread_mutex_t   g_arena_lock    = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t   g_abi_pool_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_once_t    g_abi_atfork_once = PTHREAD_ONCE_INIT;
 static ood_alloc_hooks_t g_arena_hooks   = { NULL, NULL, NULL, NULL, NULL };
+static _Atomic int       g_arena_hooks_active = 0;
+
+static void ood_abi_atfork_prepare(void) {
+    pthread_mutex_lock(&g_arena_lock);
+    pthread_mutex_lock(&g_abi_pool_lock);
+}
+
+static void ood_abi_atfork_parent(void) {
+    pthread_mutex_unlock(&g_abi_pool_lock);
+    pthread_mutex_unlock(&g_arena_lock);
+}
 
 static void ood_abi_atfork_child(void) {
     pthread_mutex_init(&g_arena_lock, NULL);
@@ -35,17 +46,21 @@ static void ood_abi_atfork_child(void) {
 }
 
 static void ood_abi_register_atfork(void) {
-    pthread_atfork(NULL, NULL, ood_abi_atfork_child);
+    pthread_atfork(ood_abi_atfork_prepare, ood_abi_atfork_parent, ood_abi_atfork_child);
 }
 
 int ood_set_alloc_hooks(const ood_alloc_hooks_t *hooks) {
     pthread_once(&g_abi_atfork_once, ood_abi_register_atfork);
     pthread_mutex_lock(&g_arena_lock);
+    int active = 0;
     if (hooks) {
         g_arena_hooks = *hooks;
+        active = (hooks->alloc_aligned || hooks->free_mem ||
+                  hooks->map_pages || hooks->unmap_pages) ? 1 : 0;
     } else {
         memset(&g_arena_hooks, 0, sizeof(g_arena_hooks));
     }
+    atomic_store_explicit(&g_arena_hooks_active, active, memory_order_release);
     pthread_mutex_unlock(&g_arena_lock);
     return 0;
 }
@@ -60,8 +75,13 @@ void ood_get_alloc_hooks(ood_alloc_hooks_t *out) {
 void *ood_arena_alloc(size_t alignment, size_t size) {
     if (size == 0) size = 1;
     if (alignment < sizeof(void *)) alignment = sizeof(void *);
-    if (g_arena_hooks.alloc_aligned) {
-        return g_arena_hooks.alloc_aligned(g_arena_hooks.ctx, alignment, size);
+    if (__builtin_expect(atomic_load_explicit(&g_arena_hooks_active, memory_order_acquire), 0)) {
+        pthread_mutex_lock(&g_arena_lock);
+        ood_alloc_hooks_t h = g_arena_hooks;
+        pthread_mutex_unlock(&g_arena_lock);
+        if (h.alloc_aligned) {
+            return h.alloc_aligned(h.ctx, alignment, size);
+        }
     }
     void *ptr = NULL;
     if (posix_memalign(&ptr, alignment, size) != 0) return NULL;
@@ -70,9 +90,14 @@ void *ood_arena_alloc(size_t alignment, size_t size) {
 
 void ood_arena_free(void *ptr, size_t size) {
     if (!ptr) return;
-    if (g_arena_hooks.free_mem) {
-        g_arena_hooks.free_mem(g_arena_hooks.ctx, ptr, size);
-        return;
+    if (__builtin_expect(atomic_load_explicit(&g_arena_hooks_active, memory_order_acquire), 0)) {
+        pthread_mutex_lock(&g_arena_lock);
+        ood_alloc_hooks_t h = g_arena_hooks;
+        pthread_mutex_unlock(&g_arena_lock);
+        if (h.free_mem) {
+            h.free_mem(h.ctx, ptr, size);
+            return;
+        }
     }
     (void)size;
     free(ptr);
@@ -80,9 +105,14 @@ void ood_arena_free(void *ptr, size_t size) {
 
 void *ood_arena_map(void *hint, size_t size, int prot) {
     if (size == 0) return MAP_FAILED;
-    if (g_arena_hooks.map_pages) {
-        void *p = g_arena_hooks.map_pages(g_arena_hooks.ctx, hint, size, prot);
-        return p ? p : MAP_FAILED;
+    if (__builtin_expect(atomic_load_explicit(&g_arena_hooks_active, memory_order_acquire), 0)) {
+        pthread_mutex_lock(&g_arena_lock);
+        ood_alloc_hooks_t h = g_arena_hooks;
+        pthread_mutex_unlock(&g_arena_lock);
+        if (h.map_pages) {
+            void *p = h.map_pages(h.ctx, hint, size, prot);
+            return p ? p : MAP_FAILED;
+        }
     }
     int flags = MAP_PRIVATE | MAP_ANONYMOUS | (hint ? MAP_FIXED : 0);
     return mmap(hint, size, prot, flags, -1, 0);
@@ -90,8 +120,13 @@ void *ood_arena_map(void *hint, size_t size, int prot) {
 
 int ood_arena_unmap(void *addr, size_t size) {
     if (!addr || size == 0) return 0;
-    if (g_arena_hooks.unmap_pages) {
-        return g_arena_hooks.unmap_pages(g_arena_hooks.ctx, addr, size);
+    if (__builtin_expect(atomic_load_explicit(&g_arena_hooks_active, memory_order_acquire), 0)) {
+        pthread_mutex_lock(&g_arena_lock);
+        ood_alloc_hooks_t h = g_arena_hooks;
+        pthread_mutex_unlock(&g_arena_lock);
+        if (h.unmap_pages) {
+            return h.unmap_pages(h.ctx, addr, size);
+        }
     }
     return munmap(addr, size);
 }
@@ -215,11 +250,12 @@ int ood_elf_map_stream(const ood_page_provider_t *provider, ood_stream_elf_info_
 #else
         ehdr.e_machine != EM_X86_64 ||
 #endif
-        ehdr.e_phnum == 0) {
+        ehdr.e_phnum == 0 ||
+        ehdr.e_phentsize != sizeof(Elf64_Phdr)) {
         return -1;
     }
 
-    size_t phdr_sz = (size_t)ehdr.e_phnum * (size_t)ehdr.e_phentsize;
+    size_t phdr_sz = (size_t)ehdr.e_phnum * sizeof(Elf64_Phdr);
     Elf64_Phdr *phdrs = (Elf64_Phdr *)ood_arena_alloc(16, phdr_sz);
     if (!phdrs) return -1;
 
@@ -234,8 +270,17 @@ int ood_elf_map_stream(const ood_page_provider_t *provider, ood_stream_elf_info_
 
     for (uint16_t i = 0; i < ehdr.e_phnum; i++) {
         if (phdrs[i].p_type == PT_LOAD) {
+            if (phdrs[i].p_filesz > phdrs[i].p_memsz ||
+                phdrs[i].p_vaddr + phdrs[i].p_memsz < phdrs[i].p_vaddr) {
+                ood_arena_free(phdrs, phdr_sz);
+                return -1;
+            }
             uint64_t lo = OOD_PAGE_DOWN(phdrs[i].p_vaddr);
             uint64_t hi = OOD_PAGE_UP(phdrs[i].p_vaddr + phdrs[i].p_memsz);
+            if (hi < lo) {
+                ood_arena_free(phdrs, phdr_sz);
+                return -1;
+            }
             if (lo < min_va) min_va = lo;
             if (hi > max_va) max_va = hi;
         } else if (phdrs[i].p_type == PT_INTERP && phdrs[i].p_filesz > 0) {
@@ -275,14 +320,11 @@ int ood_elf_map_stream(const ood_page_provider_t *provider, ood_stream_elf_info_
     uintptr_t load_bias = (ehdr.e_type == ET_DYN) ? ((uintptr_t)base_mem - (uintptr_t)min_va) : 0;
     uintptr_t phdr_in_mem = 0;
 
+    /* Pass 1: stream all PT_LOAD bytes while base_mem is PROT_READ|PROT_WRITE */
     for (uint16_t i = 0; i < ehdr.e_phnum; i++) {
         if (phdrs[i].p_type != PT_LOAD) continue;
 
-        uint64_t seg_lo  = OOD_PAGE_DOWN(phdrs[i].p_vaddr);
-        uint64_t seg_hi  = OOD_PAGE_UP(phdrs[i].p_vaddr + phdrs[i].p_memsz);
-        size_t   seg_sz  = (size_t)(seg_hi - seg_lo);
-        void    *seg_va  = (void *)(load_bias + (uintptr_t)seg_lo);
-        uint8_t *dst     = (uint8_t *)(load_bias + (uintptr_t)phdrs[i].p_vaddr);
+        uint8_t *dst = (uint8_t *)(load_bias + (uintptr_t)phdrs[i].p_vaddr);
 
         if (phdrs[i].p_filesz > 0) {
             if (ood_stream_read_exact(provider, phdrs[i].p_offset, (size_t)phdrs[i].p_filesz, dst) != 0) {
@@ -300,12 +342,28 @@ int ood_elf_map_stream(const ood_page_provider_t *provider, ood_stream_elf_info_
             ehdr.e_phoff < phdrs[i].p_offset + phdrs[i].p_filesz) {
             phdr_in_mem = load_bias + (uintptr_t)phdrs[i].p_vaddr + (uintptr_t)(ehdr.e_phoff - phdrs[i].p_offset);
         }
+    }
 
+    /* Pass 2: apply final segment permissions after all copies finish (merges shared boundary pages) */
+    for (uint16_t i = 0; i < ehdr.e_phnum; i++) {
+        if (phdrs[i].p_type != PT_LOAD || phdrs[i].p_memsz == 0) continue;
+        uint64_t seg_lo = OOD_PAGE_DOWN(phdrs[i].p_vaddr);
+        uint64_t seg_hi = OOD_PAGE_UP(phdrs[i].p_vaddr + phdrs[i].p_memsz);
         int prot = 0;
         if (phdrs[i].p_flags & PF_R) prot |= PROT_READ;
         if (phdrs[i].p_flags & PF_W) prot |= PROT_WRITE;
         if (phdrs[i].p_flags & PF_X) prot |= PROT_EXEC;
-        if (mprotect(seg_va, seg_sz, prot) != 0) {
+        for (uint16_t j = 0; j < ehdr.e_phnum; j++) {
+            if (j == i || phdrs[j].p_type != PT_LOAD || phdrs[j].p_memsz == 0) continue;
+            uint64_t jlo = OOD_PAGE_DOWN(phdrs[j].p_vaddr);
+            uint64_t jhi = OOD_PAGE_UP(phdrs[j].p_vaddr + phdrs[j].p_memsz);
+            if (jlo < seg_hi && jhi > seg_lo) {
+                if (phdrs[j].p_flags & PF_R) prot |= PROT_READ;
+                if (phdrs[j].p_flags & PF_W) prot |= PROT_WRITE;
+                if (phdrs[j].p_flags & PF_X) prot |= PROT_EXEC;
+            }
+        }
+        if (mprotect((void *)(load_bias + (uintptr_t)seg_lo), (size_t)(seg_hi - seg_lo), prot) != 0) {
             ood_arena_unmap(base_mem, total_span);
             ood_arena_free(phdrs, phdr_sz);
             return -1;
@@ -332,10 +390,16 @@ void ood_elf_unmap_stream(const ood_stream_elf_info_t *info) {
 /* =========================================================================
  * 5. Process-Global Stable Micro-ABI Vtable (ood_abi_v1_t)
  * ========================================================================= */
+extern ood_cpu_pool_t *ood_engine_shared_pool(void) __attribute__((weak));
+
 static ood_cpu_pool_t *g_abi_pool      = NULL;
 static _Atomic uint64_t g_abi_proof_flags = 0ULL;
 
 static ood_cpu_pool_t *ood_abi_ensure_pool(void) {
+    if (ood_engine_shared_pool) {
+        ood_cpu_pool_t *ep = ood_engine_shared_pool();
+        if (ep) return ep;
+    }
     ood_cpu_pool_t *p = __atomic_load_n(&g_abi_pool, __ATOMIC_ACQUIRE);
     if (p) return p;
     pthread_once(&g_abi_atfork_once, ood_abi_register_atfork);
