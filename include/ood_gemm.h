@@ -134,6 +134,46 @@ void ood_gemm_dual_i8_fused(
     float *C_f32, int ldc
 );
 
+/* General BLAS epilogue variants with beta accumulation: C = scale*(A*B) + beta*C */
+void ood_gemm_i8_prepacked_ex(
+    ood_cpu_pool_t *pool,
+    int M, int N, int K,
+    const int8_t *A, int lda,
+    const ood_gemm_i8_bpack_t *B_pack,
+    float scale, float beta,
+    float *C_f32, int ldc
+);
+
+void ood_gemm_dual_i8_fused_ex(
+    ood_cpu_pool_t *pool,
+    int M, int N, int K,
+    const int8_t *A_hi, const int8_t *A_lo, int lda,
+    const ood_gemm_i8_bpack_t *B_hi_pack,
+    const ood_gemm_i8_bpack_t *B_lo_pack,
+    float s_hh, float s_hl, float beta,
+    float *C_f32, int ldc
+);
+
+/* Direct IEEE-754 FP16 (uint16_t) -> Dual-INT8 quantizer (AVX-512 F16C / NEON / scalar) */
+void ood_quantize_f16_dual_i8(
+    const uint16_t *src_f16, size_t n,
+    int8_t *hi, int8_t *lo,
+    float *out_scale_hi, float *out_scale_lo
+);
+
+/* General IEEE-754 FP16 GEMM via equivalent Dual-INT8 VNNI/i8mm slicing (full NN/NT/TN/TT + alpha/beta):
+ *   C_f32 = alpha * op(A_f16) * op(B_f16) + beta * C_f32 */
+void ood_gemm_f16(
+    ood_cpu_pool_t *pool,
+    ood_gemm_trans_t transA, ood_gemm_trans_t transB,
+    int M, int N, int K,
+    float alpha,
+    const uint16_t *A_f16, int lda,
+    const uint16_t *B_f16, int ldb,
+    float beta,
+    float *C_f32, int ldc
+);
+
 
 /* =========================================================================
  * v0.7.6: Persistent Big-CPU Zero-Pack VNNI GEMV & Fused GeGLU Primitives
