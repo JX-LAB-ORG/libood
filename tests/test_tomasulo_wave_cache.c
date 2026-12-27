@@ -236,7 +236,8 @@ static void init_pool(node_t *nodes, uint32_t n) {
 static int run_wave_case(ood_cpu_pool_t *pool, const char *label,
                          uint32_t n_nodes, uint64_t n_ops,
                          uint32_t conflict_pct, uint32_t io_pct,
-                         uint32_t iters, int large_cold_hot) {
+                         uint32_t iters, int large_cold_hot,
+                         double *tot_seq_ms, double *tot_wave_ms) {
     node_t *ref_nodes = (node_t *)aligned_alloc(64, (size_t)n_nodes * sizeof(node_t));
     node_t *got_nodes = (node_t *)aligned_alloc(64, (size_t)n_nodes * sizeof(node_t));
     init_pool(ref_nodes, n_nodes);
@@ -313,8 +314,10 @@ static int run_wave_case(ood_cpu_pool_t *pool, const char *label,
         }
     }
 
-    printf("  %-32s | Seq=%6.2f ms | OoO-Wave=%6.2f ms (%5.2fx) | max_err=%.1e | %s\n",
-           label, seq_ms, wave_ms, seq_ms / wave_ms, max_err,
+    if (tot_seq_ms)  *tot_seq_ms  += seq_ms;
+    if (tot_wave_ms) *tot_wave_ms += wave_ms;
+    printf("  %-32s | Seq=%7.2f ms | OoO-Wave=%7.2f ms (%5.2fx) | max_err=%.1e | %s\n",
+           label, seq_ms, wave_ms, (wave_ms > 0.0) ? (seq_ms / wave_ms) : 0.0, max_err,
            ok ? "[EXACT + IN-ORDER]" : "[FAIL!]");
 
     if (devnull >= 0) close(devnull);
@@ -331,14 +334,17 @@ int main(void) {
 
     printf("=== libood v0.9.5 OoO Ready-Wave Super-SIMD + Causal Cache Steering (%u threads) ===\n", nt);
     int fails = 0;
-    fails += run_wave_case(pool, "Wave 0%  Conf, 0%  Syscall",   4096, 40000,  0,   0, 200, 0);
-    fails += run_wave_case(pool, "Wave 20% Conf, 0%  Syscall",   4096, 40000, 20,   0, 200, 0);
-    fails += run_wave_case(pool, "Wave 50% Conf, 0%  Syscall",   4096, 40000, 50,   0, 200, 0);
-    fails += run_wave_case(pool, "Wave 20% Conf, 20% Syscall",   4096, 40000, 20,  20, 200, 0);
-    fails += run_wave_case(pool, "Wave 20% Conf, 100% Syscall",  4096, 40000, 20, 100, 200, 0);
+    double tot_seq = 0.0, tot_wave = 0.0;
+    fails += run_wave_case(pool, "Wave 0%  Conf, 0%  Syscall",   4096, 200000,  0,   0, 200, 0, &tot_seq, &tot_wave);
+    fails += run_wave_case(pool, "Wave 20% Conf, 0%  Syscall",   4096, 200000, 20,   0, 200, 0, &tot_seq, &tot_wave);
+    fails += run_wave_case(pool, "Wave 50% Conf, 0%  Syscall",   4096, 200000, 50,   0, 200, 0, &tot_seq, &tot_wave);
+    fails += run_wave_case(pool, "Wave 20% Conf, 20% Syscall",   4096, 200000, 20,  20, 200, 0, &tot_seq, &tot_wave);
+    fails += run_wave_case(pool, "Wave 20% Conf, 100% Syscall",  4096, 200000, 20, 100, 200, 0, &tot_seq, &tot_wave);
     printf("--- Suite 2: 64 MB (>L3) Hot-Causal (T0) + Cold-Streaming (NTA + MLP) ---\n");
-    fails += run_wave_case(pool, "64MB Causal+Cold, 0% Sys",  1048576, 40000,  0,   0, 100, 1);
-    fails += run_wave_case(pool, "64MB Causal+Cold, 20% Sys", 1048576, 40000,  0,  20, 100, 1);
+    fails += run_wave_case(pool, "64MB Causal+Cold, 0% Sys",  1048576, 200000,  0,   0, 100, 1, &tot_seq, &tot_wave);
+    fails += run_wave_case(pool, "64MB Causal+Cold, 20% Sys", 1048576, 200000,  0,  20, 100, 1, &tot_seq, &tot_wave);
+    printf("=== Full-Suite End-to-End Total: Seq=%7.2f ms | OoO-Wave=%7.2f ms (%5.2fx) ===\n",
+           tot_seq, tot_wave, (tot_wave > 0.0) ? (tot_seq / tot_wave) : 0.0);
 
     ood_cpu_destroy(pool);
     if (fails == 0) {

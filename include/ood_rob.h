@@ -1565,12 +1565,9 @@ static void ood_tom_persistent_worker(uint32_t wid, uint32_t num_slots, void *vc
         idle_spins++;
         if (idle_spins < 2048u) {
             ood_tom_pause_();
-        } else if (idle_spins < 8192u) {
+        } else {
             if ((idle_spins & 63u) == 0u) sched_yield();
             else ood_tom_pause_();
-        } else {
-            struct timespec ts = { 0, 20000L }; /* 20 us: yield core only on sustained serial chains */
-            nanosleep(&ts, NULL);
         }
     }
 }
