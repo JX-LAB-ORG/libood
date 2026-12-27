@@ -204,6 +204,63 @@ __attribute__((noinline)) static void snn_op_2obj(uint64_t seq, ood_rob_ctx_t *c
     }
 }
 
+/* 8-lane SIMD Wave version of snn_op_2obj (all count lanes guaranteed mutually disjoint dst/src!) */
+static void snn_wave_2obj(const uint64_t *seqs, uint32_t count, ood_rob_ctx_t *ctx, void *varg) {
+    (void)ctx;
+    snn_args_t *a = (snn_args_t *)varg;
+    const uint32_t extra = a->extra_iters;
+    if (count == 8u) {
+        snn_neuron_t *dsts[8], *srcs[8];
+        const snn_event_t *evs[8];
+        _Alignas(32) float vv[8];
+        _Alignas(32) float uu[8];
+        for (uint32_t l = 0u; l < 8u; l++) {
+            const snn_event_t *ev = &a->events[seqs[l]];
+            snn_neuron_t *dst = &a->neurons[ev->dst];
+            snn_neuron_t *src = (ev->src != UINT32_MAX) ? &a->neurons[ev->src] : dst;
+            evs[l]  = ev;
+            dsts[l] = dst;
+            srcs[l] = src;
+            float mod_w = ev->weight * (1.0f + 0.02f * src->pre_trace);
+            vv[l] = dst->v * 0.96f + mod_w;
+            uu[l] = dst->u * 0.98f;
+        }
+        for (uint32_t k = 0u; k < extra; k++) {
+            for (uint32_t l = 0u; l < 8u; l++) {
+                float v = vv[l] * 0.9991f + 0.0017f * uu[l] + 0.0003f;
+                float u = uu[l] * 0.9983f + 0.0009f * v;
+                vv[l] = v;
+                uu[l] = u;
+            }
+        }
+        for (uint32_t l = 0u; l < 8u; l++) {
+            snn_neuron_t *dst = dsts[l];
+            snn_neuron_t *src = srcs[l];
+            const snn_event_t *ev = evs[l];
+            float v = vv[l], u = uu[l];
+            if (v >= 1.0f) {
+                dst->spikes++;
+                v = -0.2f;
+                dst->post_trace = dst->post_trace * 0.9f + 1.0f;
+                src->pre_trace  = src->pre_trace * 0.95f + 0.25f * dst->post_trace;
+            } else {
+                src->pre_trace  = src->pre_trace * 0.99f + 0.05f;
+            }
+            dst->v = v;
+            dst->u = u;
+            dst->last_t = ev->t;
+            dst->hash_acc = (dst->hash_acc * 16777619u) ^ (uint32_t)(seqs[l] + 1u) ^ src->spikes;
+            if (src != dst) {
+                src->hash_acc = (src->hash_acc * 16777619u) ^ (uint32_t)(seqs[l] + 7u) ^ dst->spikes;
+            }
+        }
+    } else {
+        for (uint32_t l = 0u; l < count; l++) {
+            snn_op_2obj(seqs[l], ctx, varg);
+        }
+    }
+}
+
 /* 64B Cacheline-Address mode test (0/1/2-addr mix) */
 typedef struct {
     _Alignas(64) uint64_t val;
@@ -341,16 +398,29 @@ static int run_snn_case(const char *label, ood_cpu_pool_t *pool,
         return (tom_ok && disj_ok && keys_ok) ? 0 : 1;
     }
 
-    double ns_per_op_seq  = (seq_ms  * 1e6) / (double)num_events;
-    if (0) {
-        (void)disj_ms; (void)keys_ms;
-    } else {
-        printf("%-34s | Seq:%6.2fms (%5.1fns) | Tom:%6.2fms (%4.2fx) | Disj:%6.2fms (%4.2fx) %s\n",
-               label, seq_ms, ns_per_op_seq,
-               tom_ms, seq_ms / tom_ms,
-               disj_ms, seq_ms / disj_ms,
-               (tom_ok && disj_ok) ? "[BIT-EXACT]" : "[MISMATCH]");
+    snn_neuron_t *dw_n = (snn_neuron_t *)calloc(num_neurons, sizeof(snn_neuron_t));
+    ood_rob_t rob_dw;
+    ood_rob_init(&rob_dw, dw_n, sizeof(snn_neuron_t), num_neurons);
+    t0 = now_ms();
+    for (int r = 0; r < repeats; r++) {
+        memset(dw_n, 0, num_neurons * sizeof(snn_neuron_t));
+        snn_args_t args = { dw_n, events, extra_iters };
+        ood_rob_execute_disjoint_wave(pool, &rob_dw, num_events, dec, snn_wave_2obj, &args, NULL);
     }
+    double dw_ms = (now_ms() - t0) / repeats;
+    ood_rob_destroy(&rob_dw);
+    bool dw_ok = (memcmp(ref_n, dw_n, num_neurons * sizeof(snn_neuron_t)) == 0);
+    free(dw_n);
+    keys_ok = dw_ok;
+
+    double ns_per_op_seq = (seq_ms * 1e6) / (double)num_events;
+    (void)keys_ms;
+    printf("%-34s | Seq:%6.2fms (%5.1fns) | Tom:%6.2fms (%4.2fx) | Causal:%6.2fms (%4.2fx) | Causal+Wave:%5.2fms (%5.2fx, %4.1fns) %s\n",
+           label, seq_ms, ns_per_op_seq,
+           tom_ms, seq_ms / tom_ms,
+           disj_ms, seq_ms / disj_ms,
+           dw_ms, seq_ms / dw_ms, (dw_ms * 1e6) / (double)num_events,
+           (tom_ok && disj_ok && dw_ok) ? "[BIT-EXACT]" : "[MISMATCH]");
 
     free(ref_n); free(tom_n); free(disj_n);
     return (tom_ok && disj_ok && keys_ok) ? 0 : 1;
