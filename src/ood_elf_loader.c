@@ -1107,9 +1107,8 @@ static void ood_gemm_dispatch_cabi(
     /* Zero-prepack single-pipeline streaming FP32 -> Dual-INT8 / INT8 GEMM:
      * no offline B packing, no bcache cold-start cliff, handles arbitrary NN/NT/TN/TT
      * + alpha/beta + strided lda/ldb/ldc on brand-new one-shot matrices. */
-    bool stream_worthwhile = (g_gemm_mode == 2)
-        ? (M >= 32 && N >= 256 && K >= 256)
-        : (M >= 64 && N >= 256 && K >= 256);
+    int min_m = (g_gemm_mode == 2) ? 64 : ((tb == OOD_GEMM_TRANS) ? 128 : 192);
+    bool stream_worthwhile = (M >= min_m && N >= 256 && K >= 256);
     if (g_gemm_mode == 0 || !stream_worthwhile || alpha == 0.0f) {
         ood_gemm_f32(pool, ta, tb, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc);
         return;
