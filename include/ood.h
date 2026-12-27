@@ -15,7 +15,7 @@ extern "C" {
 
 #define OOD_VERSION_MAJOR 0
 #define OOD_VERSION_MINOR 9
-#define OOD_VERSION_PATCH 2
+#define OOD_VERSION_PATCH 5
 
 #ifndef OOD_CACHELINE_SIZE
 #define OOD_CACHELINE_SIZE 64
