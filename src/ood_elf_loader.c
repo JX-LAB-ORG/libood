@@ -497,8 +497,11 @@ static char *ood_passthrough_realpath(const char *path, char *resolved_path) {
 
 static void ood_post_dlopen_rewire(const char *tag, const char *filename) {
     if (!g_rdebug) return;
-    while (atomic_exchange_explicit(&g_rewire_lock, 1, memory_order_acquire) != 0) {
-        ood_cpu_relax();
+    uint32_t rspin = 0u;
+    while (atomic_load_explicit(&g_rewire_lock, memory_order_relaxed) != 0 ||
+           atomic_exchange_explicit(&g_rewire_lock, 1, memory_order_acquire) != 0) {
+        if (++rspin < 1024u) ood_cpu_relax();
+        else { sched_yield(); rspin = 0u; }
     }
     size_t objs = 0;
     size_t slots = ood_rewire_all_objects_locked(&objs);

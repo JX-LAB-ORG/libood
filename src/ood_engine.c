@@ -371,8 +371,10 @@ void GOMP_barrier(void) {
         atomic_store_explicit(&g_loop.barrier_count, 0, memory_order_relaxed);
         atomic_store_explicit(&g_loop.barrier_sense, my_sense, memory_order_release);
     } else {
+        uint32_t bspin = 0u;
         while (atomic_load_explicit(&g_loop.barrier_sense, memory_order_acquire) != my_sense) {
-            ENG_PAUSE();
+            if (++bspin < 2048u) ENG_PAUSE();
+            else { sched_yield(); bspin = 0u; }
         }
     }
 }
