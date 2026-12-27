@@ -824,14 +824,60 @@ static ood_bcache_obj_t *ood_bcache_build_obj(const float *B, int K, int N, int 
             ok = true;
         }
     } else {
+        int need_lo = (mode != 2);
         size_t b_elems = (size_t)K * (size_t)N;
         int8_t *b_hi_q = (int8_t *)malloc(b_elems);
-        int8_t *b_lo_q = (int8_t *)malloc(b_elems);
-        if (b_hi_q && b_lo_q) {
+        int8_t *b_lo_q = need_lo ? (int8_t *)malloc(b_elems) : NULL;
+        if (b_hi_q && (!need_lo || b_lo_q)) {
             float sh = 0.0f, sl = 0.0f;
-            ood_quantize_dual_i8(B, b_elems, b_hi_q, b_lo_q, &sh, &sl);
+            if (tb == OOD_GEMM_NO_TRANS && ldb == N) {
+                ood_quantize_dual_i8(B, b_elems, b_hi_q, b_lo_q, &sh, &sl);
+            } else {
+                /* TransB (Y = X @ W^T) or strided ldb: one-time transpose/de-stride + quantize */
+                float amax = 0.0f;
+                int rows = (tb == OOD_GEMM_TRANS) ? N : K;
+                int cols = (tb == OOD_GEMM_TRANS) ? K : N;
+                for (int r = 0; r < rows; r++) {
+                    const float *brow = B + (size_t)r * (size_t)ldb;
+                    for (int c = 0; c < cols; c++) {
+                        float v = brow[c] < 0.0f ? -brow[c] : brow[c];
+                        if (v > amax) amax = v;
+                    }
+                }
+                if (amax < 1e-12f) {
+                    memset(b_hi_q, 0, b_elems);
+                    if (b_lo_q) memset(b_lo_q, 0, b_elems);
+                    sh = 1.0f; sl = 1.0f;
+                } else {
+                    double s_hi_d = (double)amax / 127.0;
+                    double inv_hi_d = 127.0 / (double)amax;
+                    double s_lo_d = s_hi_d / 128.0;
+                    double inv_lo_d = 128.0 / s_hi_d;
+                    sh = (float)s_hi_d;
+                    sl = (float)s_lo_d;
+                    for (int kk = 0; kk < K; kk++) {
+                        int8_t *dh = b_hi_q + (size_t)kk * (size_t)N;
+                        int8_t *dl = b_lo_q ? (b_lo_q + (size_t)kk * (size_t)N) : NULL;
+                        for (int nn = 0; nn < N; nn++) {
+                            double v = (tb == OOD_GEMM_TRANS)
+                                ? (double)B[(size_t)nn * (size_t)ldb + kk]
+                                : (double)B[(size_t)kk * (size_t)ldb + nn];
+                            double qhd = v * inv_hi_d;
+                            int qh = (qhd >= 0.0) ? (int)(qhd + 0.5) : (int)(qhd - 0.5);
+                            if (qh > 127) qh = 127; else if (qh < -128) qh = -128;
+                            dh[nn] = (int8_t)qh;
+                            if (dl) {
+                                double qld = (v - (double)qh * s_hi_d) * inv_lo_d;
+                                int ql = (qld >= 0.0) ? (int)(qld + 0.5) : (int)(qld - 0.5);
+                                if (ql > 127) ql = 127; else if (ql < -128) ql = -128;
+                                dl[nn] = (int8_t)ql;
+                            }
+                        }
+                    }
+                }
+            }
             if (ood_gemm_i8_pack_b(K, N, b_hi_q, N, &obj->b_hi) == 0 &&
-                ood_gemm_i8_pack_b(K, N, b_lo_q, N, &obj->b_lo) == 0) {
+                (!need_lo || ood_gemm_i8_pack_b(K, N, b_lo_q, N, &obj->b_lo) == 0)) {
                 obj->ptr   = B;
                 obj->K     = K;
                 obj->N     = N;
@@ -864,7 +910,8 @@ typedef struct {
     ood_bcache_l0_slot_t slots[OOD_BCACHE_L0_SLOTS];
     int8_t              *a_hi;
     int8_t              *a_lo;
-    size_t               a_cap;
+    size_t               a_hi_cap;
+    size_t               a_lo_cap;
 } ood_bcache_tls_t;
 
 static pthread_key_t  g_bcache_tls_key;
@@ -1035,14 +1082,13 @@ static void ood_gemm_dispatch_cabi(
         ? ((N >= 1024 && K >= 1024) || (M <= 128 && N >= 256 && K >= 256))
         : ((M >= 16 && N >= 1024 && K >= 1024) || (g_num_logical_cpus <= 2 && M <= 128 && N >= 256 && K >= 256));
     if (g_gemm_mode == 0 || !dual_worthwhile || (M <= 16 && N <= 16 && K <= 32) ||
-        ta != OOD_GEMM_NO_TRANS || tb != OOD_GEMM_NO_TRANS ||
-        alpha != 1.0f || beta != 0.0f || lda != K || ldb != N) {
+        ta != OOD_GEMM_NO_TRANS || beta != 0.0f || lda != K) {
         ood_gemm_f32(pool, ta, tb, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc);
         return;
     }
 
-    uint64_t ck = ood_bcache_cksum(B, K, N, ldb, OOD_GEMM_NO_TRANS);
-    ood_bcache_obj_t *bobj = ood_bcache_lookup_tls_l0(B, K, N, ldb, ck, g_gemm_mode, OOD_GEMM_NO_TRANS);
+    uint64_t ck = ood_bcache_cksum(B, K, N, ldb, tb);
+    ood_bcache_obj_t *bobj = ood_bcache_lookup_tls_l0(B, K, N, ldb, ck, g_gemm_mode, tb);
     if (!bobj) {
         ood_gemm_f32(pool, ta, tb, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc);
         return;
@@ -1058,27 +1104,33 @@ static void ood_gemm_dispatch_cabi(
         ood_gemm_f32(pool, ta, tb, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc);
         return;
     }
+    int need_lo = (g_gemm_mode != 2);
     size_t a_elems = (size_t)M * (size_t)K;
-    if (a_elems > btls->a_cap) {
-        free(btls->a_hi); free(btls->a_lo);
+    if (a_elems > btls->a_hi_cap) {
+        free(btls->a_hi);
         size_t cap = (a_elems + 63u) & ~(size_t)63u;
         btls->a_hi = (int8_t *)aligned_alloc(64, cap);
+        btls->a_hi_cap = btls->a_hi ? cap : 0;
+    }
+    if (need_lo && a_elems > btls->a_lo_cap) {
+        free(btls->a_lo);
+        size_t cap = (a_elems + 63u) & ~(size_t)63u;
         btls->a_lo = (int8_t *)aligned_alloc(64, cap);
-        btls->a_cap = (btls->a_hi && btls->a_lo) ? cap : 0;
+        btls->a_lo_cap = btls->a_lo ? cap : 0;
     }
     int8_t *tls_a_hi = btls->a_hi;
-    int8_t *tls_a_lo = btls->a_lo;
-    if (!tls_a_hi || !tls_a_lo) {
+    int8_t *tls_a_lo = need_lo ? btls->a_lo : NULL;
+    if (!tls_a_hi || (need_lo && !tls_a_lo)) {
         ood_gemm_f32(pool, ta, tb, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc);
         return;
     }
     float sa_hi = 0.0f, sa_lo = 0.0f;
     ood_quantize_dual_i8(A, a_elems, tls_a_hi, tls_a_lo, &sa_hi, &sa_lo);
     if (g_gemm_mode == 2) {
-        ood_gemm_i8_prepacked(pool, M, N, K, tls_a_hi, K, &bp_hi, sa_hi * sb_hi, C, ldc);
+        ood_gemm_i8_prepacked(pool, M, N, K, tls_a_hi, K, &bp_hi, sa_hi * sb_hi * alpha, C, ldc);
     } else {
         ood_gemm_dual_i8_fused(pool, M, N, K, tls_a_hi, tls_a_lo, K, &bp_hi, &bp_lo,
-                               sa_hi * sb_hi, sa_hi * sb_lo, C, ldc);
+                               sa_hi * sb_hi * alpha, sa_hi * sb_lo * alpha, C, ldc);
     }
     OOD_STAT_ADD(g_stat_gemm_dual_i8, 1);
 }

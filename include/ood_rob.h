@@ -1839,6 +1839,9 @@ typedef struct {
     ood_rob_t               *rob;
     uint64_t                 total_ops;
     ood_rob_decode_fn        decode_fn;
+    const uint8_t           *key0_base;
+    const uint8_t           *key1_base;
+    size_t                   key_stride;
     ood_rob_op_fn            op_fn;
     ood_rob_wave_fn          wave_fn;
     void                    *user_arg;
@@ -1935,7 +1938,53 @@ static void ood_disj_persistent_worker(uint32_t wid, uint32_t num_slots, void *v
                 uint32_t *obj_lv = cs->obj_lv;
                 uint16_t *ev_bin = cs->ev_bin;
 
-                for (; wlen < max_w; wlen++) {
+                if (dc->key0_base) {
+                    const uint8_t *p0 = dc->key0_base + c0 * dc->key_stride;
+                    const uint8_t *p1 = dc->key1_base ? (dc->key1_base + c0 * dc->key_stride) : NULL;
+                    const size_t   ks = dc->key_stride;
+                    for (; wlen < max_w; wlen++, p0 += ks) {
+                        uint32_t id0;
+                        memcpy(&id0, p0, sizeof(uint32_t));
+                        uint32_t lv = 0u;
+                        uint32_t owner = 0u;
+                        if (owner_bins) {
+                            uint32_t ob = id0 >> owner_shift;
+                            owner = nt_mask ? (ob & nt_mask) : (ob % nt);
+                        }
+                        uint32_t k0 = (id0 >> cl_shift) & OOD_DISJ_TBL_MASK;
+                        uint32_t e0 = obj_lv[k0];
+                        if ((e0 & 0xFFFF0000u) == ep_tag) {
+                            uint32_t p0_lv = e0 & 0xFFu;
+                            uint32_t o0    = (e0 >> 8) & 0xFFu;
+                            lv = (owner_bins && o0 == owner) ? p0_lv : (p0_lv + 1u);
+                        }
+                        if (p1) {
+                            uint32_t id1;
+                            memcpy(&id1, p1, sizeof(uint32_t));
+                            p1 += ks;
+                            uint32_t k1 = (id1 >> cl_shift) & OOD_DISJ_TBL_MASK;
+                            uint32_t e1 = obj_lv[k1];
+                            if ((e1 & 0xFFFF0000u) == ep_tag) {
+                                uint32_t p1_lv = e1 & 0xFFu;
+                                uint32_t o1    = (e1 >> 8) & 0xFFu;
+                                uint32_t lv1   = (owner_bins && o1 == owner) ? p1_lv : (p1_lv + 1u);
+                                if (lv1 > lv) lv = lv1;
+                            }
+                            if (lv >= OOD_DISJ_MAX_LV) break;
+                            uint32_t packed = ep_tag | (owner << 8) | lv;
+                            obj_lv[k0] = packed;
+                            obj_lv[k1] = packed;
+                        } else {
+                            if (lv >= OOD_DISJ_MAX_LV) break;
+                            obj_lv[k0] = ep_tag | (owner << 8) | lv;
+                        }
+                        uint32_t b = lv * bins_per_lv + owner;
+                        ev_bin[wlen] = (uint16_t)b;
+                        lvl_cnt[lv]++;
+                        bin_cnt[b]++;
+                        if (lv > max_lv) max_lv = lv;
+                    }
+                } else for (; wlen < max_w; wlen++) {
                     ood_rob_uop_t uop;
                     uop.n_objs  = 0u;
                     uop.n_addrs = 0u;
@@ -2038,7 +2087,33 @@ static void ood_disj_persistent_worker(uint32_t wid, uint32_t num_slots, void *v
                 cs->bin_off[nbins] = acc;
 
                 uint64_t *oseqs = cs->ordered_seqs;
-                if (wave_fn) {
+                if (wave_fn && dc->key0_base) {
+                    uint32_t *oid0 = cs->ordered_id0;
+                    uint32_t *oid1 = cs->ordered_id1;
+                    const uint8_t *p0 = dc->key0_base + c0 * dc->key_stride;
+                    const uint8_t *p1 = dc->key1_base ? (dc->key1_base + c0 * dc->key_stride) : NULL;
+                    const size_t   ks = dc->key_stride;
+                    if (p1) {
+                        for (uint32_t i = 0u; i < wlen; i++, p0 += ks, p1 += ks) {
+                            uint32_t dst_p = pos[ev_bin[i]]++;
+                            uint32_t v0, v1;
+                            memcpy(&v0, p0, sizeof(uint32_t));
+                            memcpy(&v1, p1, sizeof(uint32_t));
+                            oseqs[dst_p] = c0 + i;
+                            oid0[dst_p]  = v0;
+                            oid1[dst_p]  = v1;
+                        }
+                    } else {
+                        for (uint32_t i = 0u; i < wlen; i++, p0 += ks) {
+                            uint32_t dst_p = pos[ev_bin[i]]++;
+                            uint32_t v0;
+                            memcpy(&v0, p0, sizeof(uint32_t));
+                            oseqs[dst_p] = c0 + i;
+                            oid0[dst_p]  = v0;
+                            oid1[dst_p]  = UINT32_MAX;
+                        }
+                    }
+                } else if (wave_fn) {
                     uint32_t *oid0 = cs->ordered_id0;
                     uint32_t *oid1 = cs->ordered_id1;
                     for (uint32_t i = 0u; i < wlen; i++) {
@@ -2144,8 +2219,9 @@ static void ood_disj_persistent_worker(uint32_t wid, uint32_t num_slots, void *v
 
 static inline void ood_disj_run_common_(ood_cpu_pool_t *pool, ood_rob_t *rob,
                                           uint64_t total_ops, uint32_t block_shift,
-                                          ood_rob_decode_fn decode_fn, ood_rob_op_fn op_fn,
-                                          ood_rob_wave_fn wave_fn,
+                                          ood_rob_decode_fn decode_fn,
+                                          const void *key0_base, const void *key1_base, size_t key_stride,
+                                          ood_rob_op_fn op_fn, ood_rob_wave_fn wave_fn,
                                           void *user_arg, ood_rob_stats_t *out_stats) {
     if (total_ops == 0u || (!op_fn && !wave_fn)) return;
     ood_rob_ctx_t dctx = {
@@ -2155,7 +2231,7 @@ static inline void ood_disj_run_common_(ood_cpu_pool_t *pool, ood_rob_t *rob,
         .tom_stk = NULL, .tom_top = NULL, .tom_wid = 0, .tom_depth = 0
     };
     uint32_t nt = pool ? ood_cpu_num_threads(pool) : 1u;
-    if (nt <= 1u || !decode_fn || total_ops < 16u) {
+    if (nt <= 1u || (!decode_fn && (!key0_base || key_stride < sizeof(uint32_t))) || total_ops < 16u) {
         if (wave_fn) { for (uint64_t seq = 0; seq < total_ops; seq++) wave_fn(&seq, 1u, &dctx, user_arg); } else { for (uint64_t seq = 0; seq < total_ops; seq++) op_fn(seq, &dctx, user_arg); }
         if (out_stats) {
             out_stats->total_ops          = total_ops;
@@ -2234,6 +2310,9 @@ static inline void ood_disj_run_common_(ood_cpu_pool_t *pool, ood_rob_t *rob,
     dc->rob            = rob;
     dc->total_ops      = total_ops;
     dc->decode_fn      = decode_fn;
+    dc->key0_base      = (const uint8_t *)key0_base;
+    dc->key1_base      = (const uint8_t *)key1_base;
+    dc->key_stride     = key_stride;
     dc->op_fn          = op_fn;
     dc->wave_fn        = wave_fn;
     dc->user_arg       = user_arg;
@@ -2271,7 +2350,7 @@ static inline void ood_rob_execute_disjoint_ex(ood_cpu_pool_t *pool, ood_rob_t *
                                                uint64_t total_ops, uint32_t block_shift,
                                                ood_rob_decode_fn decode_fn, ood_rob_op_fn op_fn,
                                                void *user_arg, ood_rob_stats_t *out_stats) {
-    ood_disj_run_common_(pool, rob, total_ops, block_shift, decode_fn, op_fn, NULL, user_arg, out_stats);
+    ood_disj_run_common_(pool, rob, total_ops, block_shift, decode_fn, NULL, NULL, 0u, op_fn, NULL, user_arg, out_stats);
 }
 
 /* Causal Epoch Recomposition + In-Core 8-Wide Super-SIMD Wave (Multi-Object / Recurrent SNN):
@@ -2293,7 +2372,49 @@ static inline void ood_rob_execute_disjoint_wave(ood_cpu_pool_t *pool, ood_rob_t
             shift++;
         }
     }
-    ood_disj_run_common_(pool, rob, total_ops, shift, decode_fn, NULL, wave_fn, user_arg, out_stats);
+    ood_disj_run_common_(pool, rob, total_ops, shift, decode_fn, NULL, NULL, 0u, NULL, wave_fn, user_arg, out_stats);
+}
+
+/* Zero-Decode Strided 2-Key Causal Epoch Recomposition (Scalar + 8-Wide Super-SIMD Wave):
+ * Eliminates Core-0 indirect decode_fn overhead by reading uint32_t (key0, key1) directly
+ * from strided event arrays while preserving exact cross-core causal epochs & L1d affinity. */
+static inline uint32_t ood_disj_auto_shift_(const ood_rob_t *rob, uint32_t nt) {
+    uint32_t shift = 0u;
+    if (rob && nt > 1u && rob->num_objects > nt) {
+        uint32_t target = rob->num_objects / (nt * 4u);
+        if (target > 64u) target = 64u;
+        while ((1u << (shift + 1u)) <= target && shift < 6u) shift++;
+        uint32_t cl_objs = (rob->obj_stride > 0u && rob->obj_stride < 64u)
+                               ? (uint32_t)((64u + rob->obj_stride - 1u) / rob->obj_stride) : 1u;
+        while ((1u << shift) < cl_objs && (rob->num_objects >> (shift + 1u)) >= nt && shift < 6u) {
+            shift++;
+        }
+    }
+    return shift;
+}
+
+static inline void ood_rob_execute_causal_pairs(ood_cpu_pool_t *pool, ood_rob_t *rob,
+                                                uint64_t total_ops,
+                                                const void *key0_base, const void *key1_base,
+                                                size_t key_stride,
+                                                ood_rob_op_fn op_fn, void *user_arg,
+                                                ood_rob_stats_t *out_stats) {
+    uint32_t nt = pool ? ood_cpu_num_threads(pool) : 1u;
+    uint32_t shift = ood_disj_auto_shift_(rob, nt);
+    ood_disj_run_common_(pool, rob, total_ops, shift, NULL, key0_base, key1_base, key_stride,
+                         op_fn, NULL, user_arg, out_stats);
+}
+
+static inline void ood_rob_execute_causal_pairs_wave(ood_cpu_pool_t *pool, ood_rob_t *rob,
+                                                     uint64_t total_ops,
+                                                     const void *key0_base, const void *key1_base,
+                                                     size_t key_stride,
+                                                     ood_rob_wave_fn wave_fn, void *user_arg,
+                                                     ood_rob_stats_t *out_stats) {
+    uint32_t nt = pool ? ood_cpu_num_threads(pool) : 1u;
+    uint32_t shift = ood_disj_auto_shift_(rob, nt);
+    ood_disj_run_common_(pool, rob, total_ops, shift, NULL, key0_base, key1_base, key_stride,
+                         NULL, wave_fn, user_arg, out_stats);
 }
 
 /* Zero-Collision Owner-Partitioned Event Scheduler (Object-ID mode):

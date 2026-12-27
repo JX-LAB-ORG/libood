@@ -408,19 +408,41 @@ static int run_snn_case(const char *label, ood_cpu_pool_t *pool,
         ood_rob_execute_disjoint_wave(pool, &rob_dw, num_events, dec, snn_wave_2obj, &args, NULL);
     }
     double dw_ms = (now_ms() - t0) / repeats;
-    ood_rob_destroy(&rob_dw);
     bool dw_ok = (memcmp(ref_n, dw_n, num_neurons * sizeof(snn_neuron_t)) == 0);
+
+    /* Zero-Decode Strided 2-Key Causal Pairs + 8-Wide Wave */
+    t0 = now_ms();
+    for (int r = 0; r < repeats; r++) {
+        memset(dw_n, 0, num_neurons * sizeof(snn_neuron_t));
+        snn_args_t args = { dw_n, events, extra_iters };
+        ood_rob_execute_causal_pairs_wave(pool, &rob_dw, num_events,
+                                          &events[0].dst, &events[0].src, sizeof(snn_event_t),
+                                          snn_wave_2obj, &args, NULL);
+    }
+    double pw_ms = (now_ms() - t0) / repeats;
+    bool pw_ok = (memcmp(ref_n, dw_n, num_neurons * sizeof(snn_neuron_t)) == 0);
+
+    /* Also verify scalar causal_pairs bit-exactness */
+    memset(dw_n, 0, num_neurons * sizeof(snn_neuron_t));
+    {
+        snn_args_t args = { dw_n, events, extra_iters };
+        ood_rob_execute_causal_pairs(pool, &rob_dw, num_events,
+                                     &events[0].dst, &events[0].src, sizeof(snn_event_t),
+                                     op, &args, NULL);
+    }
+    bool ps_ok = (memcmp(ref_n, dw_n, num_neurons * sizeof(snn_neuron_t)) == 0);
+    ood_rob_destroy(&rob_dw);
     free(dw_n);
-    keys_ok = dw_ok;
+    keys_ok = dw_ok && pw_ok && ps_ok;
 
     double ns_per_op_seq = (seq_ms * 1e6) / (double)num_events;
     (void)keys_ms;
-    printf("%-34s | Seq:%6.2fms (%5.1fns) | Tom:%6.2fms (%4.2fx) | Causal:%6.2fms (%4.2fx) | Causal+Wave:%5.2fms (%5.2fx, %4.1fns) %s\n",
+    printf("%-34s | Seq:%6.2fms (%5.1fns) | Causal:%5.2fms (%4.2fx) | Causal+W:%5.2fms (%4.2fx) | Pairs+W:%5.2fms (%5.2fx, %4.1fns) %s\n",
            label, seq_ms, ns_per_op_seq,
-           tom_ms, seq_ms / tom_ms,
            disj_ms, seq_ms / disj_ms,
-           dw_ms, seq_ms / dw_ms, (dw_ms * 1e6) / (double)num_events,
-           (tom_ok && disj_ok && dw_ok) ? "[BIT-EXACT]" : "[MISMATCH]");
+           dw_ms, seq_ms / dw_ms,
+           pw_ms, seq_ms / pw_ms, (pw_ms * 1e6) / (double)num_events,
+           (tom_ok && disj_ok && keys_ok) ? "[BIT-EXACT]" : "[MISMATCH]");
 
     free(ref_n); free(tom_n); free(disj_n);
     return (tom_ok && disj_ok && keys_ok) ? 0 : 1;

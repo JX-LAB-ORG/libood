@@ -205,7 +205,9 @@ typedef struct ood_abi_v1 {
     void (*disjoint_keys_wave)(void *objects, size_t obj_stride, uint32_t num_objects,
                                uint64_t total_ops, const void *key_base, size_t key_stride,
                                void *wave_fn, void *user_arg);
-    void *reserved[1];
+    void (*causal_pairs_wave)(void *objects, size_t obj_stride, uint32_t num_objects,
+                              uint64_t total_ops, const void *key0_base, const void *key1_base,
+                              size_t key_stride, void *wave_fn, void *user_arg);
 } ood_abi_v1_t;
 
 /* Retrieve process-global stable ABI vtable (safe to call from Host plugins & ELFs). */

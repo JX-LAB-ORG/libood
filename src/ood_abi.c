@@ -452,6 +452,26 @@ static void ood_abi_gemm_i8_f32_impl(int M, int N, int K,
                                      const float *B, int ldb,
                                      float *C, int ldc) {
     ood_cpu_pool_t *pool = ood_abi_ensure_pool();
+#if (defined(__AVX512VNNI__) && defined(__AVX512F__)) || (defined(__aarch64__) && (defined(__ARM_FEATURE_MATMUL_INT8) || defined(__ARM_FEATURE_DOTPROD)))
+    if (M >= 64 && N >= 256 && K >= 256) {
+        ood_gemm_i8_bpack_t bp;
+        if (ood_gemm_i8_pack_b_f32_pc(K, N, OOD_GEMM_NO_TRANS, B, ldb, &bp) == 0) {
+            int8_t *a_i8 = (int8_t *)malloc((size_t)M * (size_t)K);
+            float  *r_sc = (float *)malloc((size_t)M * sizeof(float));
+            if (a_i8 && r_sc) {
+                ood_quantize_rows_i8(A, M, K, lda, a_i8, r_sc);
+                ood_gemm_i8_prepacked_pc(pool, M, N, K, a_i8, K, r_sc, &bp, C, ldc);
+                free(a_i8);
+                free(r_sc);
+                ood_gemm_i8_free_b(&bp);
+                return;
+            }
+            free(a_i8);
+            free(r_sc);
+            ood_gemm_i8_free_b(&bp);
+        }
+    }
+#endif
     ood_gemm_f32(pool, OOD_GEMM_NO_TRANS, OOD_GEMM_NO_TRANS, M, N, K,
                  1.0f, A, lda, B, ldb, 0.0f, C, ldc);
 }
@@ -550,6 +570,24 @@ static void ood_abi_disjoint_keys_wave_impl(void *objects, size_t obj_stride, ui
     }
     ood_rob_execute_disjoint_keys_wave(pool, rob_ptr, total_ops, key_base, key_stride,
                                        (ood_rob_wave_fn)wave_fn, user_arg, NULL);
+}
+
+static void ood_abi_causal_pairs_wave_impl(void *objects, size_t obj_stride, uint32_t num_objects,
+                                           uint64_t total_ops, const void *key0_base,
+                                           const void *key1_base, size_t key_stride,
+                                           void *wave_fn, void *user_arg) {
+    ood_cpu_pool_t *pool = ood_abi_ensure_pool();
+    ood_rob_t rob;
+    ood_rob_t *rob_ptr = NULL;
+    if (objects && obj_stride > 0u && num_objects > 0u) {
+        memset(&rob, 0, sizeof(rob));
+        rob.objects     = objects;
+        rob.obj_stride  = obj_stride;
+        rob.num_objects = num_objects;
+        rob_ptr = &rob;
+    }
+    ood_rob_execute_causal_pairs_wave(pool, rob_ptr, total_ops, key0_base, key1_base, key_stride,
+                                      (ood_rob_wave_fn)wave_fn, user_arg, NULL);
 }
 
 typedef struct { int fd; } ood_abi_fd_ctx_t;
@@ -683,7 +721,7 @@ static ood_abi_v1_t g_ood_abi_v1 = {
     .disjoint_addr      = ood_abi_disjoint_addr_impl,
     .disjoint_keys      = ood_abi_disjoint_keys_impl,
     .disjoint_keys_wave = ood_abi_disjoint_keys_wave_impl,
-    .reserved           = { NULL }
+    .causal_pairs_wave  = ood_abi_causal_pairs_wave_impl
 };
 
 void ood_abi_set_proof_flags(uint64_t flags) {
