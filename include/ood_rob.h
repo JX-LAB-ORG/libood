@@ -830,7 +830,8 @@ static inline void ood_rob_execute_with_hints(ood_cpu_pool_t *pool, ood_rob_t *r
 #define OOD_TOM_ROB_MASK        (OOD_TOM_ROB_SIZE - 1u)
 #define OOD_TOM_Q_SIZE          2048u
 #define OOD_TOM_Q_MASK          (OOD_TOM_Q_SIZE - 1u)
-#define OOD_TOM_BUNDLE_MAX      4u
+#define OOD_TOM_BUNDLE_MAX      8u
+#define OOD_TOM_SCALAR_BUNDLE   4u
 #define OOD_TOM_ADDR_TABLE_SIZE 16384u
 #define OOD_TOM_ADDR_TABLE_MASK (OOD_TOM_ADDR_TABLE_SIZE - 1u)
 #define OOD_TOM_LOCK_BIT        (1u << 0)
@@ -845,12 +846,15 @@ static inline uint32_t ood_tom_seq_gen_(uint64_t seq) {
 }
 
 typedef struct {
-    uint32_t obj_ids[OOD_TOM_MAX_OBJS];
-    uint8_t  n_objs;
+    uint32_t    obj_ids[OOD_TOM_MAX_OBJS];
+    const void *addrs[OOD_TOM_MAX_OBJS];
+    uint8_t     n_objs;
+    uint8_t     n_addrs;
 } ood_rob_uop_t;
 
 typedef void (*ood_rob_decode_fn)(uint64_t seq, ood_rob_uop_t *out_uop, void *user_arg);
 typedef void (*ood_rob_retire_fn)(uint64_t seq, const void *payload, void *user_arg);
+typedef void (*ood_rob_wave_fn)(const uint64_t *seqs, uint32_t count, ood_rob_ctx_t *ctx, void *user_arg);
 #define OOD_TOM_RETIRE_PAYLOAD_MAX 48u
 
 /* Map any arbitrary pointer to a 64B cacheline key in [0, OOD_TOM_ADDR_TABLE_SIZE).
@@ -865,6 +869,9 @@ static inline void ood_rob_uop_add_addr(ood_rob_uop_t *uop, const void *ptr) {
     if (uop->n_objs < OOD_TOM_MAX_OBJS) {
         uop->obj_ids[uop->n_objs++] = ood_rob_addr_key(ptr);
     }
+    if (ptr && uop->n_addrs < OOD_TOM_MAX_OBJS) {
+        uop->addrs[uop->n_addrs++] = ptr;
+    }
 }
 
 static inline void ood_rob_uop_add_range(ood_rob_uop_t *uop, const void *ptr, size_t bytes) {
@@ -873,6 +880,9 @@ static inline void ood_rob_uop_add_range(ood_rob_uop_t *uop, const void *ptr, si
     uintptr_t a1 = ((uintptr_t)ptr + bytes - 1u) & ~(uintptr_t)63u;
     for (uintptr_t a = a0; a <= a1 && uop->n_objs < OOD_TOM_MAX_OBJS; a += 64u) {
         uop->obj_ids[uop->n_objs++] = ood_rob_addr_key((const void *)a);
+        if (uop->n_addrs < OOD_TOM_MAX_OBJS) {
+            uop->addrs[uop->n_addrs++] = (const void *)a;
+        }
     }
 }
 
@@ -890,6 +900,13 @@ typedef struct {
     void                          *uarg;
     uint8_t                        payload[OOD_TOM_RETIRE_PAYLOAD_MAX];
 } ood_tom_retire_slot_t;
+
+/* Causal cache-steering & MLP prefetch metadata (kept outside 64B hot ROB slot) */
+typedef struct {
+    const void *ptrs[2];
+    uint8_t     n_ptrs;
+    uint8_t     is_hot; /* 1 = causal reuse (prefetch T0 into L1/L2), 0 = cold streaming (NTA) */
+} ood_tom_pf_slot_t;
 
 typedef struct {
     uint64_t seqs[OOD_TOM_BUNDLE_MAX];
@@ -978,7 +995,9 @@ typedef struct {
     uint64_t           total_ops;
     ood_rob_decode_fn  decode_fn;
     ood_rob_op_fn      op_fn;
+    ood_rob_wave_fn    wave_fn;
     void              *user_arg;
+    uint8_t            has_addrs;
     uint64_t          *last_touch; /* [table_size]: seq+1 of latest in-flight touch (Core 0 private) */
     uint32_t           table_size;
 
@@ -991,6 +1010,7 @@ typedef struct {
     ood_tom_ready_q_t             ready_q;
     ood_tom_slot_t                slots[OOD_TOM_ROB_SIZE];
     ood_tom_retire_slot_t         retire_slots[OOD_TOM_ROB_SIZE];
+    ood_tom_pf_slot_t             pf_slots[OOD_TOM_ROB_SIZE];
 } ood_tom_ctx_t;
 
 /* Unique ROB-Head Retire Token drainer:
@@ -1166,6 +1186,77 @@ static inline void ood_rob_retire_defer(ood_rob_ctx_t *ctx, uint64_t seq,
     }
 }
 
+
+static inline void ood_tom_prefetch_slot_(const ood_tom_ctx_t *tc, uint64_t op_seq) {
+    if (!tc->has_addrs) return;
+    const ood_tom_pf_slot_t *pf = &tc->pf_slots[op_seq & OOD_TOM_ROB_MASK];
+    if (pf->is_hot) {
+        for (uint32_t i = 0; i < pf->n_ptrs; i++) __builtin_prefetch(pf->ptrs[i], 1, 3); /* T0: causal L1/L2 */
+    } else {
+        for (uint32_t i = 0; i < pf->n_ptrs; i++) __builtin_prefetch(pf->ptrs[i], 1, 0); /* NTA: bypass L2/L3 */
+    }
+}
+
+/* Execute a dynamically proven conflict-free wave of 1..8 ops in one vectorized call! */
+static inline void ood_tom_exec_wave_and_wake(ood_tom_ctx_t *tc, const uint64_t *seqs, uint32_t count,
+                                              ood_rob_ctx_t *dctx,
+                                              uint64_t *local_stk, uint32_t *local_top) {
+    if (count == 0u) return;
+    if (tc->has_addrs) {
+        for (uint32_t k = 0; k < count; k++) ood_tom_prefetch_slot_(tc, seqs[k]);
+    }
+    tc->wave_fn(seqs, count, dctx, tc->user_arg);
+
+    bool rb_mode = (atomic_load_explicit(&tc->has_retire_barrier, memory_order_relaxed) != 0u);
+    bool kept_local = false;
+    bool hit_head = false;
+    uint64_t rhead_hint = atomic_load_explicit(&tc->retire_head, memory_order_relaxed);
+
+    for (uint32_t k = 0; k < count; k++) {
+        uint64_t op_seq = seqs[k];
+        uint32_t slot_idx = (uint32_t)(op_seq & OOD_TOM_ROB_MASK);
+        uint32_t want_gen = ood_tom_seq_gen_(op_seq);
+        ood_tom_slot_t *sl = &tc->slots[slot_idx];
+
+        uint32_t cur = atomic_load_explicit(&sl->lock_done, memory_order_relaxed);
+        for (;;) {
+            if (cur & OOD_TOM_LOCK_BIT) {
+                ood_tom_pause_();
+                cur = atomic_load_explicit(&sl->lock_done, memory_order_relaxed);
+                continue;
+            }
+            if (atomic_compare_exchange_weak_explicit(
+                    &sl->lock_done, &cur, cur | OOD_TOM_LOCK_BIT,
+                    memory_order_acq_rel, memory_order_relaxed)) {
+                break;
+            }
+        }
+        uint32_t nw = sl->num_waiters;
+        uint64_t wcopy[OOD_TOM_MAX_OBJS];
+        for (uint32_t i = 0; i < nw; i++) wcopy[i] = sl->waiters[i];
+        atomic_store_explicit(&sl->lock_done, want_gen | OOD_TOM_DONE_BIT, memory_order_release);
+
+        if (op_seq == rhead_hint) hit_head = true;
+
+        for (uint32_t i = 0; i < nw; i++) {
+            uint64_t cseq = wcopy[i];
+            uint32_t cs = (uint32_t)(cseq & OOD_TOM_ROB_MASK);
+            if (atomic_fetch_sub_explicit(&tc->slots[cs].pending_deps, 1u, memory_order_acq_rel) == 1u) {
+                if (!kept_local && *local_top < 64u && (!rb_mode || (cseq == op_seq + 1u && *local_top == 0u))) {
+                    local_stk[(*local_top)++] = cseq;
+                    kept_local = true;
+                } else {
+                    while (!ood_tom_q_push_one(&tc->ready_q, cseq)) ood_tom_pause_();
+                }
+            }
+        }
+    }
+
+    if (hit_head && atomic_load_explicit(&tc->has_retire_defer, memory_order_relaxed) != 0u) {
+        ood_tom_try_drain_retire(tc);
+    }
+}
+
 /* CPU-Style Retire Gate for syscalls, I/O, or stateful external calls:
  * Call inside op_fn(seq, ctx, arg) right before any non-speculative side effect.
  * Guarantees all ops [0 .. seq-1] are 100% retired before returning.
@@ -1255,10 +1346,10 @@ static void ood_tom_persistent_worker(uint32_t wid, uint32_t num_slots, void *vc
             pending_b.count = 0;
             uint32_t issued_batch = 0;
             bool rb_mode = (atomic_load_explicit(&tc->has_retire_barrier, memory_order_relaxed) != 0u);
-            uint32_t b_limit   = rb_mode ? 1u : OOD_TOM_BUNDLE_MAX;
+            uint32_t b_limit   = rb_mode ? 1u : (tc->wave_fn ? OOD_TOM_BUNDLE_MAX : OOD_TOM_SCALAR_BUNDLE);
             uint32_t win_limit = rb_mode ? (num_slots * 4u + 4u) : OOD_TOM_ROB_SIZE;
             if (win_limit > OOD_TOM_ROB_SIZE) win_limit = OOD_TOM_ROB_SIZE;
-            uint32_t max_batch = rb_mode ? (num_slots * 2u) : 32u;
+            uint32_t max_batch = rb_mode ? (num_slots * 2u) : (tc->wave_fn ? 64u : 32u);
             while (next_issue < tc->total_ops &&
                    (next_issue - head) < win_limit &&
                    issued_batch < max_batch) {
@@ -1270,18 +1361,24 @@ static void ood_tom_persistent_worker(uint32_t wid, uint32_t num_slots, void *vc
                 atomic_store_explicit(&cslot->lock_done, ood_tom_seq_gen_(next_issue), memory_order_release);
 
                 ood_rob_uop_t uop;
-                uop.n_objs = 0;
+                uop.n_objs  = 0;
+                uop.n_addrs = 0;
                 tc->decode_fn(next_issue, &uop, tc->user_arg);
 
-                /* Deduplicate producers across this uop's objects / 64B cachelines */
+                /* Deduplicate producers across this uop's objects / 64B cachelines
+                 * AND classify causal reuse (hot -> T0 L1/L2) vs one-shot streaming (cold -> NTA)! */
                 uint32_t prod_slots[OOD_TOM_MAX_OBJS];
                 uint32_t n_prods = 0;
+                bool is_causal_hot = false;
                 uint32_t n_objs = (uop.n_objs <= OOD_TOM_MAX_OBJS) ? uop.n_objs : OOD_TOM_MAX_OBJS;
                 for (uint32_t k = 0; k < n_objs; k++) {
                     uint32_t oid = uop.obj_ids[k];
                     if (oid >= tc->table_size) continue;
                     uint64_t prev = tc->last_touch[oid];
                     tc->last_touch[oid] = next_issue + 1u;
+                    if (prev != 0u && (next_issue - (prev - 1u)) < 4096u) {
+                        is_causal_hot = true;
+                    }
                     if (prev > head && prev <= next_issue) {
                         uint32_t ps = (uint32_t)((prev - 1u) & OOD_TOM_ROB_MASK);
                         bool dup = false;
@@ -1289,6 +1386,18 @@ static void ood_tom_persistent_worker(uint32_t wid, uint32_t num_slots, void *vc
                             if (prod_slots[m] == ps) { dup = true; break; }
                         }
                         if (!dup) prod_slots[n_prods++] = ps;
+                    }
+                }
+                if (uop.n_addrs > 0u) {
+                    tc->has_addrs = 1u;
+                    ood_tom_pf_slot_t *pf = &tc->pf_slots[cs];
+                    uint32_t np = (uop.n_addrs <= 2u) ? uop.n_addrs : 2u;
+                    pf->n_ptrs = (uint8_t)np;
+                    pf->is_hot = is_causal_hot ? 1u : 0u;
+                    for (uint32_t p = 0; p < np; p++) {
+                        pf->ptrs[p] = uop.addrs[p];
+                        if (is_causal_hot) __builtin_prefetch(uop.addrs[p], 1, 3); /* T0: causal L1/L2 */
+                        else               __builtin_prefetch(uop.addrs[p], 1, 0); /* NTA: bypass L2/L3 */
                     }
                 }
 
@@ -1334,9 +1443,13 @@ static void ood_tom_persistent_worker(uint32_t wid, uint32_t num_slots, void *vc
                             while (!ood_tom_q_push_bundle(&tc->ready_q, &pending_b)) {
                                 ood_tom_bundle_t drain;
                                 if (ood_tom_q_pop_bundle(&tc->ready_q, &drain)) {
-                                    for (uint32_t d = 0; d < drain.count; d++) {
-                                        if (drain.seqs[d] >= head) {
-                                            ood_tom_exec_and_wake(tc, drain.seqs[d], &dctx, local_stk, &local_top);
+                                    if (tc->wave_fn) {
+                                        ood_tom_exec_wave_and_wake(tc, drain.seqs, drain.count, &dctx, local_stk, &local_top);
+                                    } else {
+                                        for (uint32_t d = 0; d < drain.count; d++) {
+                                            if (drain.seqs[d] >= head) {
+                                                ood_tom_exec_and_wake(tc, drain.seqs[d], &dctx, local_stk, &local_top);
+                                            }
                                         }
                                     }
                                 } else {
@@ -1358,9 +1471,13 @@ static void ood_tom_persistent_worker(uint32_t wid, uint32_t num_slots, void *vc
                 while (!ood_tom_q_push_bundle(&tc->ready_q, &pending_b)) {
                     ood_tom_bundle_t drain;
                     if (ood_tom_q_pop_bundle(&tc->ready_q, &drain)) {
-                        for (uint32_t d = 0; d < drain.count; d++) {
-                            if (drain.seqs[d] >= head) {
-                                ood_tom_exec_and_wake(tc, drain.seqs[d], &dctx, local_stk, &local_top);
+                        if (tc->wave_fn) {
+                            ood_tom_exec_wave_and_wake(tc, drain.seqs, drain.count, &dctx, local_stk, &local_top);
+                        } else {
+                            for (uint32_t d = 0; d < drain.count; d++) {
+                                if (drain.seqs[d] >= head) {
+                                    ood_tom_exec_and_wake(tc, drain.seqs[d], &dctx, local_stk, &local_top);
+                                }
                             }
                         }
                     } else {
@@ -1369,19 +1486,31 @@ static void ood_tom_persistent_worker(uint32_t wid, uint32_t num_slots, void *vc
                 }
             }
 
-            /* 3. Core 0 also executes ready ops (local_stk first, or 1 bundle from ready_q) */
+            /* 3. Core 0 also executes ready ops (local_stk first, or 1 bundle/wave from ready_q) */
             if (local_top > 0u) {
-                uint64_t run_seq = local_stk[--local_top];
-                ood_tom_exec_and_wake(tc, run_seq, &dctx, local_stk, &local_top);
+                if (tc->wave_fn) {
+                    uint64_t wseqs[OOD_TOM_BUNDLE_MAX];
+                    uint32_t wn = 0u;
+                    while (local_top > 0u && wn < OOD_TOM_BUNDLE_MAX) wseqs[wn++] = local_stk[--local_top];
+                    ood_tom_exec_wave_and_wake(tc, wseqs, wn, &dctx, local_stk, &local_top);
+                } else {
+                    uint64_t run_seq = local_stk[--local_top];
+                    ood_tom_exec_and_wake(tc, run_seq, &dctx, local_stk, &local_top);
+                }
                 did_work = true;
-            } else if (rb_mode || num_slots <= 2u || next_issue == tc->total_ops || (next_issue - head) >= (OOD_TOM_ROB_SIZE >> 1)) {
+            } else if (rb_mode || tc->wave_fn || num_slots <= 2u || next_issue == tc->total_ops || (next_issue - head) >= (OOD_TOM_ROB_SIZE >> 1)) {
                 ood_tom_bundle_t b;
                 if (ood_tom_q_pop_bundle(&tc->ready_q, &b)) {
-                    for (uint32_t i = b.count; i > 1u; i--) {
-                        if (local_top < 64u) local_stk[local_top++] = b.seqs[i - 1u];
-                        else { while (!ood_tom_q_push_one(&tc->ready_q, b.seqs[i - 1u])) ood_tom_pause_(); }
+                    if (tc->wave_fn) {
+                        ood_tom_exec_wave_and_wake(tc, b.seqs, b.count, &dctx, local_stk, &local_top);
+                    } else {
+                        for (uint32_t i = b.count; i > 1u; i--) {
+                            ood_tom_prefetch_slot_(tc, b.seqs[i - 1u]);
+                            if (local_top < 64u) local_stk[local_top++] = b.seqs[i - 1u];
+                            else { while (!ood_tom_q_push_one(&tc->ready_q, b.seqs[i - 1u])) ood_tom_pause_(); }
+                        }
+                        ood_tom_exec_and_wake(tc, b.seqs[0], &dctx, local_stk, &local_top);
                     }
-                    ood_tom_exec_and_wake(tc, b.seqs[0], &dctx, local_stk, &local_top);
                     did_work = true;
                 }
             }
@@ -1402,19 +1531,31 @@ static void ood_tom_persistent_worker(uint32_t wid, uint32_t num_slots, void *vc
     uint32_t idle_spins = 0;
     for (;;) {
         if (local_top > 0u) {
-            uint64_t run_seq = local_stk[--local_top];
             idle_spins = 0;
-            ood_tom_exec_and_wake(tc, run_seq, &dctx, local_stk, &local_top);
+            if (tc->wave_fn) {
+                uint64_t wseqs[OOD_TOM_BUNDLE_MAX];
+                uint32_t wn = 0u;
+                while (local_top > 0u && wn < OOD_TOM_BUNDLE_MAX) wseqs[wn++] = local_stk[--local_top];
+                ood_tom_exec_wave_and_wake(tc, wseqs, wn, &dctx, local_stk, &local_top);
+            } else {
+                uint64_t run_seq = local_stk[--local_top];
+                ood_tom_exec_and_wake(tc, run_seq, &dctx, local_stk, &local_top);
+            }
             continue;
         }
         ood_tom_bundle_t b;
         if (ood_tom_q_pop_bundle(&tc->ready_q, &b)) {
             idle_spins = 0;
-            for (uint32_t i = b.count; i > 1u; i--) {
-                if (local_top < 64u) local_stk[local_top++] = b.seqs[i - 1u];
-                else { while (!ood_tom_q_push_one(&tc->ready_q, b.seqs[i - 1u])) ood_tom_pause_(); }
+            if (tc->wave_fn) {
+                ood_tom_exec_wave_and_wake(tc, b.seqs, b.count, &dctx, local_stk, &local_top);
+            } else {
+                for (uint32_t i = b.count; i > 1u; i--) {
+                    ood_tom_prefetch_slot_(tc, b.seqs[i - 1u]);
+                    if (local_top < 64u) local_stk[local_top++] = b.seqs[i - 1u];
+                    else { while (!ood_tom_q_push_one(&tc->ready_q, b.seqs[i - 1u])) ood_tom_pause_(); }
+                }
+                ood_tom_exec_and_wake(tc, b.seqs[0], &dctx, local_stk, &local_top);
             }
-            ood_tom_exec_and_wake(tc, b.seqs[0], &dctx, local_stk, &local_top);
             continue;
         }
         if (atomic_load_explicit(&tc->all_done, memory_order_acquire)) break;
@@ -1432,9 +1573,9 @@ static void ood_tom_persistent_worker(uint32_t wid, uint32_t num_slots, void *vc
 
 static inline void ood_tom_run_common_(ood_cpu_pool_t *pool, ood_rob_t *rob, uint32_t table_size,
                                        uint64_t total_ops, ood_rob_decode_fn decode_fn,
-                                       ood_rob_op_fn op_fn, void *user_arg,
-                                       ood_rob_stats_t *out_stats) {
-    if (total_ops == 0 || !op_fn) return;
+                                       ood_rob_op_fn op_fn, ood_rob_wave_fn wave_fn,
+                                       void *user_arg, ood_rob_stats_t *out_stats) {
+    if (total_ops == 0 || (!op_fn && !wave_fn)) return;
     ood_rob_ctx_t dctx = {
         .rob = rob, .wbuf = NULL, .pkt = NULL,
         .epoch_base = 0, .prod_ver = 0, .gen = 0,
@@ -1442,7 +1583,12 @@ static inline void ood_tom_run_common_(ood_cpu_pool_t *pool, ood_rob_t *rob, uin
     };
     uint32_t nt = pool ? ood_cpu_num_threads(pool) : 1u;
     if (nt <= 1u || !decode_fn || total_ops < 16u || table_size == 0u) {
-        for (uint64_t seq = 0; seq < total_ops; seq++) op_fn(seq, &dctx, user_arg);
+        if (wave_fn) {
+            for (uint64_t seq = 0; seq < total_ops; seq++) wave_fn(&seq, 1u, &dctx, user_arg);
+        } else {
+            if (wave_fn) { for (uint64_t seq = 0; seq < total_ops; seq++) wave_fn(&seq, 1u, &dctx, user_arg); }
+        else         { for (uint64_t seq = 0; seq < total_ops; seq++) op_fn(seq, &dctx, user_arg); }
+        }
         if (out_stats) {
             out_stats->total_ops          = total_ops;
             out_stats->committed_spec     = total_ops;
@@ -1473,7 +1619,9 @@ static inline void ood_tom_run_common_(ood_cpu_pool_t *pool, ood_rob_t *rob, uin
     tc->total_ops  = total_ops;
     tc->decode_fn  = decode_fn;
     tc->op_fn      = op_fn;
+    tc->wave_fn    = wave_fn;
     tc->user_arg   = user_arg;
+    tc->has_addrs  = 0u;
     tc->last_touch = lt;
     tc->table_size = table_size;
     atomic_init(&tc->retire_head, 0u);
@@ -1506,17 +1654,28 @@ static inline void ood_rob_execute_tomasulo(ood_cpu_pool_t *pool, ood_rob_t *rob
                                             ood_rob_decode_fn decode_fn, ood_rob_op_fn op_fn,
                                             void *user_arg, ood_rob_stats_t *out_stats) {
     if (!rob) return;
-    ood_tom_run_common_(pool, rob, rob->num_objects, total_ops, decode_fn, op_fn, user_arg, out_stats);
+    ood_tom_run_common_(pool, rob, rob->num_objects, total_ops, decode_fn, op_fn, NULL, user_arg, out_stats);
 }
 
 /* Universal 64B Cacheline-Address Tomasulo Engine:
  * Works on arbitrary pointers/structs/heap objects without an ood_rob_t table.
  * In decode_fn, register touched pointers with ood_rob_uop_add_addr() / ood_rob_uop_add_range().
- * In op_fn, call ood_rob_retire_barrier(ctx) before any syscall/I/O/stateful call. */
+ * In op_fn, use ood_rob_retire_defer() (non-blocking Retire Token) or ood_rob_retire_barrier(). */
 static inline void ood_rob_execute_tomasulo_addr(ood_cpu_pool_t *pool, uint64_t total_ops,
                                                  ood_rob_decode_fn decode_fn, ood_rob_op_fn op_fn,
                                                  void *user_arg, ood_rob_stats_t *out_stats) {
-    ood_tom_run_common_(pool, NULL, OOD_TOM_ADDR_TABLE_SIZE, total_ops, decode_fn, op_fn, user_arg, out_stats);
+    ood_tom_run_common_(pool, NULL, OOD_TOM_ADDR_TABLE_SIZE, total_ops, decode_fn, op_fn, NULL, user_arg, out_stats);
+}
+
+/* OoO Ready-Wave Super-SIMD + 64B Address Scoreboard + Retire Token:
+ * Dynamically extracts up to 8 mutually independent (conflict-free) ops from a conflict-bearing
+ * sequential stream and dispatches them together to wave_fn(seqs, count, ctx, user_arg) so the
+ * backend can execute all 8 lanes simultaneously on AVX2/AVX-512 while preserving bit-exact
+ * dependencies and in-order Retire Token syscalls! */
+static inline void ood_rob_execute_tomasulo_wave(ood_cpu_pool_t *pool, uint64_t total_ops,
+                                                 ood_rob_decode_fn decode_fn, ood_rob_wave_fn wave_fn,
+                                                 void *user_arg, ood_rob_stats_t *out_stats) {
+    ood_tom_run_common_(pool, NULL, OOD_TOM_ADDR_TABLE_SIZE, total_ops, decode_fn, NULL, wave_fn, user_arg, out_stats);
 }
 
 #ifdef __cplusplus
