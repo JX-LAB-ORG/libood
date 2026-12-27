@@ -997,7 +997,7 @@ typedef struct {
     ood_rob_op_fn      op_fn;
     ood_rob_wave_fn    wave_fn;
     void              *user_arg;
-    uint8_t            has_addrs;
+    _Atomic uint32_t   has_addrs;
     uint64_t          *last_touch; /* [table_size]: seq+1 of latest in-flight touch (Core 0 private) */
     uint32_t           table_size;
 
@@ -1188,7 +1188,7 @@ static inline void ood_rob_retire_defer(ood_rob_ctx_t *ctx, uint64_t seq,
 
 
 static inline void ood_tom_prefetch_slot_(const ood_tom_ctx_t *tc, uint64_t op_seq) {
-    if (!tc->has_addrs) return;
+    if (atomic_load_explicit(&tc->has_addrs, memory_order_relaxed) == 0u) return;
     const ood_tom_pf_slot_t *pf = &tc->pf_slots[op_seq & OOD_TOM_ROB_MASK];
     if (pf->is_hot) {
         for (uint32_t i = 0; i < pf->n_ptrs; i++) __builtin_prefetch(pf->ptrs[i], 1, 3); /* T0: causal L1/L2 */
@@ -1202,7 +1202,7 @@ static inline void ood_tom_exec_wave_and_wake(ood_tom_ctx_t *tc, const uint64_t 
                                               ood_rob_ctx_t *dctx,
                                               uint64_t *local_stk, uint32_t *local_top) {
     if (count == 0u) return;
-    if (tc->has_addrs) {
+    if (atomic_load_explicit(&tc->has_addrs, memory_order_relaxed) != 0u) {
         for (uint32_t k = 0; k < count; k++) ood_tom_prefetch_slot_(tc, seqs[k]);
     }
     tc->wave_fn(seqs, count, dctx, tc->user_arg);
@@ -1210,7 +1210,6 @@ static inline void ood_tom_exec_wave_and_wake(ood_tom_ctx_t *tc, const uint64_t 
     bool rb_mode = (atomic_load_explicit(&tc->has_retire_barrier, memory_order_relaxed) != 0u);
     bool kept_local = false;
     bool hit_head = false;
-    uint64_t rhead_hint = atomic_load_explicit(&tc->retire_head, memory_order_relaxed);
 
     for (uint32_t k = 0; k < count; k++) {
         uint64_t op_seq = seqs[k];
@@ -1236,7 +1235,7 @@ static inline void ood_tom_exec_wave_and_wake(ood_tom_ctx_t *tc, const uint64_t 
         for (uint32_t i = 0; i < nw; i++) wcopy[i] = sl->waiters[i];
         atomic_store_explicit(&sl->lock_done, want_gen | OOD_TOM_DONE_BIT, memory_order_release);
 
-        if (op_seq == rhead_hint) hit_head = true;
+        if (op_seq == atomic_load_explicit(&tc->retire_head, memory_order_relaxed)) hit_head = true;
 
         for (uint32_t i = 0; i < nw; i++) {
             uint64_t cseq = wcopy[i];
@@ -1389,7 +1388,7 @@ static void ood_tom_persistent_worker(uint32_t wid, uint32_t num_slots, void *vc
                     }
                 }
                 if (uop.n_addrs > 0u) {
-                    tc->has_addrs = 1u;
+                    if (atomic_load_explicit(&tc->has_addrs, memory_order_relaxed) == 0u) atomic_store_explicit(&tc->has_addrs, 1u, memory_order_relaxed);
                     ood_tom_pf_slot_t *pf = &tc->pf_slots[cs];
                     uint32_t np = (uop.n_addrs <= 2u) ? uop.n_addrs : 2u;
                     pf->n_ptrs = (uint8_t)np;
@@ -1499,8 +1498,8 @@ static void ood_tom_persistent_worker(uint32_t wid, uint32_t num_slots, void *vc
                 }
                 did_work = true;
             } else if (rb_mode || tc->wave_fn || num_slots <= 2u || next_issue == tc->total_ops ||
-                       (atomic_load_explicit(&tc->ready_q.enq_pos, memory_order_relaxed) -
-                        atomic_load_explicit(&tc->ready_q.deq_pos, memory_order_relaxed)) >= num_slots ||
+                       (intptr_t)(atomic_load_explicit(&tc->ready_q.enq_pos, memory_order_relaxed) -
+                                  atomic_load_explicit(&tc->ready_q.deq_pos, memory_order_relaxed)) >= (intptr_t)num_slots ||
                        (next_issue - head) >= (OOD_TOM_ROB_SIZE - 64u)) {
                 ood_tom_bundle_t b;
                 if (ood_tom_q_pop_bundle(&tc->ready_q, &b)) {
@@ -1587,8 +1586,7 @@ static inline void ood_tom_run_common_(ood_cpu_pool_t *pool, ood_rob_t *rob, uin
         if (wave_fn) {
             for (uint64_t seq = 0; seq < total_ops; seq++) wave_fn(&seq, 1u, &dctx, user_arg);
         } else {
-            if (wave_fn) { for (uint64_t seq = 0; seq < total_ops; seq++) wave_fn(&seq, 1u, &dctx, user_arg); }
-        else         { for (uint64_t seq = 0; seq < total_ops; seq++) op_fn(seq, &dctx, user_arg); }
+            for (uint64_t seq = 0; seq < total_ops; seq++) op_fn(seq, &dctx, user_arg);
         }
         if (out_stats) {
             out_stats->total_ops          = total_ops;
@@ -1605,7 +1603,11 @@ static inline void ood_tom_run_common_(ood_cpu_pool_t *pool, ood_rob_t *rob, uin
     uint64_t *lt = (uint64_t *)calloc((size_t)table_size, sizeof(uint64_t));
     if (!tc || !lt) {
         free(tc); free(lt);
-        for (uint64_t seq = 0; seq < total_ops; seq++) op_fn(seq, &dctx, user_arg);
+        if (wave_fn) {
+            for (uint64_t seq = 0; seq < total_ops; seq++) wave_fn(&seq, 1u, &dctx, user_arg);
+        } else {
+            for (uint64_t seq = 0; seq < total_ops; seq++) op_fn(seq, &dctx, user_arg);
+        }
         if (out_stats) {
             out_stats->total_ops          = total_ops;
             out_stats->committed_spec     = total_ops;
@@ -1622,7 +1624,7 @@ static inline void ood_tom_run_common_(ood_cpu_pool_t *pool, ood_rob_t *rob, uin
     tc->op_fn      = op_fn;
     tc->wave_fn    = wave_fn;
     tc->user_arg   = user_arg;
-    tc->has_addrs  = 0u;
+    atomic_init(&tc->has_addrs, 0u);
     tc->last_touch = lt;
     tc->table_size = table_size;
     atomic_init(&tc->retire_head, 0u);
