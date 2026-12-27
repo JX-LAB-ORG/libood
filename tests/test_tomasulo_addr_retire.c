@@ -55,12 +55,31 @@ typedef struct {
 
 typedef struct {
     const addr_op_t *ops;
-    /* Non-thread-safe external log (only safe to mutate after ood_rob_retire_barrier!) */
+    /* Non-thread-safe external log (only safe to mutate in-order at retire!) */
     uint64_t *log_seq;
     double   *log_val;
     size_t    log_pos;
-    int       io_fd; /* real POSIX fd for write() syscall test (-1 if disabled) */
+    int       io_fd;     /* real POSIX fd for write() syscall test (-1 if disabled) */
+    uint8_t   use_defer; /* 0 = blocking ood_rob_retire_barrier, 1 = non-blocking Retire Token */
 } addr_ctx_t;
+
+typedef struct {
+    double   res;
+    uint64_t hits;
+} io_retire_payload_t;
+
+static void addr_retire_commit(uint64_t seq, const void *vpayload, void *varg) {
+    addr_ctx_t *ac = (addr_ctx_t *)varg;
+    const io_retire_payload_t *p = (const io_retire_payload_t *)vpayload;
+    size_t pos = ac->log_pos++;
+    ac->log_seq[pos] = seq;
+    ac->log_val[pos] = p->res;
+    if (ac->io_fd >= 0) {
+        uint64_t rec[2] = { seq, p->hits };
+        ssize_t w = write(ac->io_fd, rec, sizeof(rec));
+        (void)w;
+    }
+}
 
 static inline double heavy_math(double a, double b, uint32_t iters) {
     double acc = a * 0.125 + b * 0.25 + 1.0;
@@ -96,16 +115,14 @@ static void addr_exec(uint64_t seq, ood_rob_ctx_t *ctx, void *varg) {
     }
 
     /* Non-speculative side effect (stateful external call + POSIX write() syscall):
-     * gated strictly at retire_head == seq! */
+     * either non-blocking Retire Token (ood_rob_retire_defer) or blocking Retire Gate! */
     if (op->do_io) {
-        ood_rob_retire_barrier(ctx);
-        size_t pos = ac->log_pos++;
-        ac->log_seq[pos] = seq;
-        ac->log_val[pos] = res;
-        if (ac->io_fd >= 0) {
-            uint64_t rec[2] = { seq, op->src->hits };
-            ssize_t w = write(ac->io_fd, rec, sizeof(rec));
-            (void)w;
+        io_retire_payload_t p = { .res = res, .hits = op->src->hits };
+        if (ac->use_defer) {
+            ood_rob_retire_defer(ctx, seq, addr_retire_commit, &p, sizeof(p), ac);
+        } else {
+            ood_rob_retire_barrier(ctx);
+            addr_retire_commit(seq, &p, ac);
         }
     }
 }
@@ -121,7 +138,8 @@ static void init_nodes(node_t **nodes, uint32_t n) {
 
 static int run_addr_case(ood_cpu_pool_t *pool, const char *label,
                          uint32_t n_nodes, uint64_t n_ops,
-                         uint32_t conflict_pct, uint32_t io_pct, uint32_t iters) {
+                         uint32_t conflict_pct, uint32_t io_pct, uint32_t iters,
+                         uint8_t use_defer) {
     /* Individually malloc'd scattered heap nodes (tests arbitrary pointer hashing!) */
     node_t **ref_nodes = (node_t **)calloc(n_nodes, sizeof(node_t *));
     node_t **got_nodes = (node_t **)calloc(n_nodes, sizeof(node_t *));
@@ -158,12 +176,12 @@ static int run_addr_case(ood_cpu_pool_t *pool, const char *label,
 
     int devnull = open("/dev/null", O_WRONLY);
 
-    addr_ctx_t rctx = { .ops = ref_ops, .log_seq = ref_lseq, .log_val = ref_lval, .log_pos = 0, .io_fd = devnull };
+    addr_ctx_t rctx = { .ops = ref_ops, .log_seq = ref_lseq, .log_val = ref_lval, .log_pos = 0, .io_fd = devnull, .use_defer = use_defer };
     double t0 = now_ms();
     for (uint64_t k = 0; k < n_ops; k++) addr_exec(k, NULL, &rctx);
     double seq_ms = now_ms() - t0;
 
-    addr_ctx_t gctx = { .ops = got_ops, .log_seq = got_lseq, .log_val = got_lval, .log_pos = 0, .io_fd = devnull };
+    addr_ctx_t gctx = { .ops = got_ops, .log_seq = got_lseq, .log_val = got_lval, .log_pos = 0, .io_fd = devnull, .use_defer = use_defer };
     ood_rob_stats_t st = {0};
     double t1 = now_ms();
     ood_rob_execute_tomasulo_addr(pool, n_ops, addr_decode, addr_exec, &gctx, &st);
@@ -214,20 +232,25 @@ int main(void) {
 
     printf("=== libood v0.9.4 Universal 64B Address Tomasulo + Retire-Gate Suite (%u threads) ===\n", nt);
     int fails = 0;
-    fails += run_addr_case(pool, "Addr 0%  Conflict, 0%  Syscall", 2048, 10000,   0,   0, 200);
-    fails += run_addr_case(pool, "Addr 20% Conflict, 0%  Syscall", 2048, 10000,  20,   0, 200);
-    fails += run_addr_case(pool, "Addr 50% Conflict, 0%  Syscall", 2048, 10000,  50,   0, 200);
-    fails += run_addr_case(pool, "Addr 20% Conflict, 20% Syscall", 2048, 10000,  20,  20, 200);
-    fails += run_addr_case(pool, "Addr 20% Conflict, 100% Syscall",2048, 10000,  20, 100, 200);
-    fails += run_addr_case(pool, "Addr 100% RAW,     100% Syscall",2048,  5000, 100, 100, 200);
+    fails += run_addr_case(pool, "Addr 0%  Conf, 0%  Sys",         2048, 10000,   0,   0, 200, 0);
+    fails += run_addr_case(pool, "Addr 20% Conf, 0%  Sys",         2048, 10000,  20,   0, 200, 0);
+    fails += run_addr_case(pool, "Addr 50% Conf, 0%  Sys",         2048, 10000,  50,   0, 200, 0);
+    printf("--- Non-Blocking Split-Phase Retire Token (ood_rob_retire_defer) ---\n");
+    fails += run_addr_case(pool, "Token 20% Conf, 20% Sys",        2048, 10000,  20,  20, 200, 1);
+    fails += run_addr_case(pool, "Token 20% Conf, 100% Sys",       2048, 10000,  20, 100, 200, 1);
+    fails += run_addr_case(pool, "Token 100% RAW, 100% Sys",       2048,  5000, 100, 100, 200, 1);
+    printf("--- Blocking Retire Gate (ood_rob_retire_barrier) ---\n");
+    fails += run_addr_case(pool, "Gate  20% Conf, 20% Sys",        2048, 10000,  20,  20, 200, 0);
+    fails += run_addr_case(pool, "Gate  20% Conf, 100% Sys",       2048, 10000,  20, 100, 200, 0);
 
     ood_cpu_destroy(pool);
 
-    /* Explicit 4-thread oversubscribed deadlock stress test (100% retire_barrier!) */
+    /* Explicit 4-thread oversubscribed 100% syscall stress (Token vs Gate) */
     ood_cpu_config_t cfg4 = { .num_threads = 4, .deque_capacity = 1024, .spin_iters = 1000 };
     ood_cpu_pool_t *pool4 = ood_cpu_create(&cfg4);
-    printf("--- 4-Thread Oversubscribed 100%% Retire-Barrier Deadlock Stress ---\n");
-    fails += run_addr_case(pool4, "4T Stress 20% Conf, 100% Sys",  1024,  4000,  20, 100, 100);
+    printf("--- 4-Thread Oversubscribed 100%% Syscall Stress ---\n");
+    fails += run_addr_case(pool4, "4T Token 20% Conf, 100% Sys",   1024,  4000,  20, 100, 100, 1);
+    fails += run_addr_case(pool4, "4T Gate  20% Conf, 100% Sys",   1024,  4000,  20, 100, 100, 0);
     ood_cpu_destroy(pool4);
 
     if (fails == 0) {
