@@ -290,14 +290,17 @@ static struct r_debug   *g_rdebug = NULL;
 static _Atomic int       g_rewire_lock = 0;
 uintptr_t                g_real_target_entry __attribute__((used)) = 0;
 
-static _Atomic uint64_t  g_stat_host_forwards   = 0;
+#define OOD_STAT_ADD(var, val) \
+    do { if (__builtin_expect(g_loader_verbose, 0)) \
+        atomic_fetch_add_explicit(&(var), (uint64_t)(val), memory_order_relaxed); \
+    } while (0)
+
 static _Atomic uint64_t  g_stat_dlopen_rewires  = 0;
 static _Atomic uint64_t  g_stat_proc_exe_virt   = 0;
 static _Atomic uint64_t  g_stat_smt_pins        = 0;
 static _Atomic uint64_t  g_stat_vk_dispatches   = 0;
 static _Atomic uint64_t  g_stat_vk_workgroups   = 0;
 static _Atomic uint64_t  g_stat_vk_submits      = 0;
-static _Atomic uint64_t  g_stat_mtx_spin_wins   = 0;
 static _Atomic uint64_t  g_stat_fakecpu_queries = 0;
 static _Atomic uint64_t  g_stat_gemm_calls      = 0;
 static _Atomic uint64_t  g_stat_gemm_dual_i8    = 0;
@@ -330,10 +333,7 @@ typedef int     (*host_pthread_getaffinity_np_fn)(unsigned long, size_t, void *)
 typedef int     (*host_pthread_setaffinity_np_fn)(unsigned long, size_t, const void *);
 typedef int     (*host_sched_cpucount_fn)(size_t, const void *);
 
-static host_pthread_create_fn     g_host_pthread_create     = NULL;
 static host_pthread_setname_np_fn    g_host_pthread_setname_np    = NULL;
-static host_pthread_mutex_lock_fn    g_host_pthread_mutex_lock    = NULL;
-static host_pthread_mutex_trylock_fn g_host_pthread_mutex_trylock = NULL;
 static host_readlink_fn           g_host_readlink           = NULL;
 static host_readlinkat_fn         g_host_readlinkat         = NULL;
 static host_readlink_chk_fn       g_host_readlink_chk       = NULL;
@@ -442,7 +442,7 @@ static inline bool ood_is_proc_self_exe(const char *path) {
 
 static ssize_t ood_passthrough_readlink(const char *path, char *buf, size_t bufsiz) {
     if (ood_is_proc_self_exe(path) && g_target_realpath_len > 0 && buf && bufsiz > 0) {
-        atomic_fetch_add_explicit(&g_stat_proc_exe_virt, 1, memory_order_relaxed);
+        OOD_STAT_ADD(g_stat_proc_exe_virt, 1);
         size_t n = (g_target_realpath_len < bufsiz) ? g_target_realpath_len : bufsiz;
         ood_raw_memcpy(buf, g_target_realpath, n);
         return (ssize_t)n;
@@ -452,7 +452,7 @@ static ssize_t ood_passthrough_readlink(const char *path, char *buf, size_t bufs
 
 static ssize_t ood_passthrough_readlinkat(int dirfd, const char *path, char *buf, size_t bufsiz) {
     if (ood_is_proc_self_exe(path) && g_target_realpath_len > 0 && buf && bufsiz > 0) {
-        atomic_fetch_add_explicit(&g_stat_proc_exe_virt, 1, memory_order_relaxed);
+        OOD_STAT_ADD(g_stat_proc_exe_virt, 1);
         size_t n = (g_target_realpath_len < bufsiz) ? g_target_realpath_len : bufsiz;
         ood_raw_memcpy(buf, g_target_realpath, n);
         return (ssize_t)n;
@@ -462,7 +462,7 @@ static ssize_t ood_passthrough_readlinkat(int dirfd, const char *path, char *buf
 
 static ssize_t ood_passthrough_readlink_chk(const char *path, char *buf, size_t len, size_t buflen) {
     if (ood_is_proc_self_exe(path) && g_target_realpath_len > 0 && buf && len > 0) {
-        atomic_fetch_add_explicit(&g_stat_proc_exe_virt, 1, memory_order_relaxed);
+        OOD_STAT_ADD(g_stat_proc_exe_virt, 1);
         size_t cap = (len < buflen) ? len : buflen;
         size_t n = (g_target_realpath_len < cap) ? g_target_realpath_len : cap;
         ood_raw_memcpy(buf, g_target_realpath, n);
@@ -473,7 +473,7 @@ static ssize_t ood_passthrough_readlink_chk(const char *path, char *buf, size_t 
 
 static ssize_t ood_passthrough_readlinkat_chk(int dirfd, const char *path, char *buf, size_t len, size_t buflen) {
     if (ood_is_proc_self_exe(path) && g_target_realpath_len > 0 && buf && len > 0) {
-        atomic_fetch_add_explicit(&g_stat_proc_exe_virt, 1, memory_order_relaxed);
+        OOD_STAT_ADD(g_stat_proc_exe_virt, 1);
         size_t cap = (len < buflen) ? len : buflen;
         size_t n = (g_target_realpath_len < cap) ? g_target_realpath_len : cap;
         ood_raw_memcpy(buf, g_target_realpath, n);
@@ -484,7 +484,7 @@ static ssize_t ood_passthrough_readlinkat_chk(int dirfd, const char *path, char 
 
 static char *ood_passthrough_realpath(const char *path, char *resolved_path) {
     if (ood_is_proc_self_exe(path) && g_target_realpath_len > 0) {
-        atomic_fetch_add_explicit(&g_stat_proc_exe_virt, 1, memory_order_relaxed);
+        OOD_STAT_ADD(g_stat_proc_exe_virt, 1);
         char *dst = resolved_path ? resolved_path : (char *)malloc(g_target_realpath_len + 1u);
         if (!dst) return NULL;
         ood_raw_memcpy(dst, g_target_realpath, g_target_realpath_len + 1u);
@@ -505,7 +505,7 @@ static void ood_post_dlopen_rewire(const char *tag, const char *filename) {
     size_t slots = ood_rewire_all_objects_locked(&objs);
     atomic_store_explicit(&g_rewire_lock, 0, memory_order_release);
     if (slots > 0) {
-        atomic_fetch_add_explicit(&g_stat_dlopen_rewires, slots, memory_order_relaxed);
+        OOD_STAT_ADD(g_stat_dlopen_rewires, slots);
         if (g_loader_verbose) {
             char buf[256];
             size_t p = 0;
@@ -533,7 +533,7 @@ static void *ood_passthrough_dlopen(const char *filename, int flags) {
         (ood_cstr_has(filename, "libcudart") || ood_cstr_has(filename, "libcublas") ||
          ood_cstr_has(filename, "libcuda")   || ood_cstr_has(filename, "libopenblas") ||
          ood_cstr_has(filename, "libblas"))) {
-        atomic_fetch_add_explicit(&g_stat_fakegpu_ops, 1, memory_order_relaxed);
+        OOD_STAT_ADD(g_stat_fakegpu_ops, 1);
         return OOD_FAKEGPU_DL_HANDLE;
     }
     return NULL;
@@ -543,12 +543,6 @@ static void *ood_passthrough_dlmopen(long lmid, const char *filename, int flags)
     void *handle = g_host_dlmopen(lmid, filename, flags);
     if (handle) ood_post_dlopen_rewire("dlmopen", filename);
     return handle;
-}
-
-static int ood_passthrough_pthread_create(void *thr, const void *attr,
-                                          void *(*start_routine)(void *), void *arg) {
-    atomic_fetch_add_explicit(&g_stat_host_forwards, 1, memory_order_relaxed);
-    return g_host_pthread_create(thr, attr, start_routine, arg);
 }
 
 static _Atomic uint32_t g_pin_rr_cursor = 0;
@@ -563,33 +557,10 @@ static void ood_apply_smt_pin_for_name(const char *name) {
     if (cpu < 64u) {
         uint64_t mask = (1ULL << cpu);
         if (ood_sys_sched_setaffinity(0, sizeof(mask), &mask) == 0) {
-            atomic_fetch_add_explicit(&g_stat_smt_pins, 1, memory_order_relaxed);
+            OOD_STAT_ADD(g_stat_smt_pins, 1);
         }
     }
 }
-
-static int ood_passthrough_pthread_mutex_lock(void *mtx) {
-    /* On <= 3 logical CPUs, go straight to host futex lock (never burn the sibling core spinning).
-     * Never call loader-side dlsym() from inside target TLS (dual-ld safe). */
-    if (g_num_logical_cpus >= 4) {
-        if (!g_host_pthread_mutex_trylock && g_host_dlsym) {
-            g_host_pthread_mutex_trylock = (host_pthread_mutex_trylock_fn)g_host_dlsym(NULL, "pthread_mutex_trylock");
-        }
-        if (g_host_pthread_mutex_trylock) {
-            for (int i = 0; i < 16; i++) {
-                int rc = g_host_pthread_mutex_trylock(mtx);
-                if (rc == 0) {
-                    if (i > 0) atomic_fetch_add_explicit(&g_stat_mtx_spin_wins, 1, memory_order_relaxed);
-                    return 0;
-                }
-                if (rc != 16 /* EBUSY */) break;
-                ood_cpu_relax();
-            }
-        }
-    }
-    return g_host_pthread_mutex_lock(mtx);
-}
-
 
 static int ood_passthrough_pthread_setname_np(unsigned long thr, const char *name) {
     if (thr == (unsigned long)pthread_self()) {
@@ -613,7 +584,7 @@ static void ood_fill_fakecpu_mask(size_t cpusetsize, void *mask) {
 
 static long ood_passthrough_sysconf(int name) {
     if (g_fakecpu_n > 0 && (name == 83 /* _SC_NPROCESSORS_CONF */ || name == 84 /* _SC_NPROCESSORS_ONLN */)) {
-        atomic_fetch_add_explicit(&g_stat_fakecpu_queries, 1, memory_order_relaxed);
+        OOD_STAT_ADD(g_stat_fakecpu_queries, 1);
         return (long)g_fakecpu_n;
     }
     return g_host_sysconf(name);
@@ -621,7 +592,7 @@ static long ood_passthrough_sysconf(int name) {
 
 static int ood_passthrough_get_nprocs(void) {
     if (g_fakecpu_n > 0) {
-        atomic_fetch_add_explicit(&g_stat_fakecpu_queries, 1, memory_order_relaxed);
+        OOD_STAT_ADD(g_stat_fakecpu_queries, 1);
         return (int)g_fakecpu_n;
     }
     return g_host_get_nprocs();
@@ -629,7 +600,7 @@ static int ood_passthrough_get_nprocs(void) {
 
 static int ood_passthrough_get_nprocs_conf(void) {
     if (g_fakecpu_n > 0) {
-        atomic_fetch_add_explicit(&g_stat_fakecpu_queries, 1, memory_order_relaxed);
+        OOD_STAT_ADD(g_stat_fakecpu_queries, 1);
         return (int)g_fakecpu_n;
     }
     return g_host_get_nprocs_conf();
@@ -637,7 +608,7 @@ static int ood_passthrough_get_nprocs_conf(void) {
 
 static int ood_passthrough_sched_getaffinity(pid_t pid, size_t cpusetsize, void *mask) {
     if (g_fakecpu_n > 0) {
-        atomic_fetch_add_explicit(&g_stat_fakecpu_queries, 1, memory_order_relaxed);
+        OOD_STAT_ADD(g_stat_fakecpu_queries, 1);
         ood_fill_fakecpu_mask(cpusetsize, mask);
         return 0;
     }
@@ -646,7 +617,7 @@ static int ood_passthrough_sched_getaffinity(pid_t pid, size_t cpusetsize, void 
 
 static int ood_passthrough_pthread_getaffinity_np(unsigned long thr, size_t cpusetsize, void *mask) {
     if (g_fakecpu_n > 0) {
-        atomic_fetch_add_explicit(&g_stat_fakecpu_queries, 1, memory_order_relaxed);
+        OOD_STAT_ADD(g_stat_fakecpu_queries, 1);
         ood_fill_fakecpu_mask(cpusetsize, mask);
         return 0;
     }
@@ -679,7 +650,7 @@ static int ood_passthrough_pthread_setaffinity_np(unsigned long thr, size_t cpus
 
 static int ood_passthrough_sched_cpucount(size_t setsize, const void *setp) {
     if (g_fakecpu_n > 0) {
-        atomic_fetch_add_explicit(&g_stat_fakecpu_queries, 1, memory_order_relaxed);
+        OOD_STAT_ADD(g_stat_fakecpu_queries, 1);
     }
     return g_host_sched_cpucount(setsize, setp);
 }
@@ -694,12 +665,7 @@ static int ood_passthrough_prctl(int option, unsigned long arg2, unsigned long a
 
 static void *ood_route_dynamic_symbol(const char *symbol, void *host_sym) {
     if (!host_sym || !symbol) return host_sym;
-    if (ood_cstr_eq(symbol, "pthread_mutex_lock")) {
-        if (!g_host_pthread_mutex_lock) g_host_pthread_mutex_lock = (host_pthread_mutex_lock_fn)host_sym;
-        if (!g_host_pthread_mutex_trylock) g_host_pthread_mutex_trylock = (host_pthread_mutex_trylock_fn)g_host_dlsym(NULL, "pthread_mutex_trylock");
-        return (void *)ood_passthrough_pthread_mutex_lock;
-    }
-    if (ood_cstr_eq(symbol, "pthread_setname_np")) {
+    if (g_loader_pin_smt && g_num_logical_cpus >= 4 && ood_cstr_eq(symbol, "pthread_setname_np")) {
         if (!g_host_pthread_setname_np) {
             g_host_pthread_setname_np = (host_pthread_setname_np_fn)host_sym;
         }
@@ -1061,7 +1027,7 @@ static void ood_gemm_dispatch_cabi(
             return;
         }
         ood_gemm_q4_prepacked(pool, M, N, K, A, lda, &bobj->b_q4, C, ldc);
-        atomic_fetch_add_explicit(&g_stat_gemm_dual_i8, 1, memory_order_relaxed);
+        OOD_STAT_ADD(g_stat_gemm_dual_i8, 1);
         return;
     }
 
@@ -1114,7 +1080,7 @@ static void ood_gemm_dispatch_cabi(
         ood_gemm_dual_i8_fused(pool, M, N, K, tls_a_hi, tls_a_lo, K, &bp_hi, &bp_lo,
                                sa_hi * sb_hi, sa_hi * sb_lo, C, ldc);
     }
-    atomic_fetch_add_explicit(&g_stat_gemm_dual_i8, 1, memory_order_relaxed);
+    OOD_STAT_ADD(g_stat_gemm_dual_i8, 1);
 }
 
 static void ood_route_cblas_sgemm(
@@ -1124,7 +1090,7 @@ static void ood_route_cblas_sgemm(
     const float *B, int ldb,
     float beta, float *C, int ldc
 ) {
-    atomic_fetch_add_explicit(&g_stat_gemm_calls, 1, memory_order_relaxed);
+    OOD_STAT_ADD(g_stat_gemm_calls, 1);
     ood_cpu_pool_t *pool = ood_engine_shared_pool();
     ood_gemm_trans_t ta = (TransA == 111) ? OOD_GEMM_NO_TRANS : OOD_GEMM_TRANS;
     ood_gemm_trans_t tb = (TransB == 111) ? OOD_GEMM_NO_TRANS : OOD_GEMM_TRANS;
@@ -1142,7 +1108,7 @@ static void ood_route_fortran_sgemm(
     const float *B, const int *ldb,
     const float *beta, float *C, const int *ldc
 ) {
-    atomic_fetch_add_explicit(&g_stat_gemm_calls, 1, memory_order_relaxed);
+    OOD_STAT_ADD(g_stat_gemm_calls, 1);
     ood_cpu_pool_t *pool = ood_engine_shared_pool();
     ood_gemm_trans_t ta = (transa && (*transa == 'N' || *transa == 'n')) ? OOD_GEMM_NO_TRANS : OOD_GEMM_TRANS;
     ood_gemm_trans_t tb = (transb && (*transb == 'N' || *transb == 'n')) ? OOD_GEMM_NO_TRANS : OOD_GEMM_TRANS;
@@ -1152,7 +1118,7 @@ static void ood_route_fortran_sgemm(
 /* --- Fake GPU (--fakegpu=N) + Heterogeneous CUDA / cuBLAS C ABI Virtualization --- */
 static int ood_route_cudaGetDeviceCount(int *count) {
     if (g_fakegpu_n > 0) {
-        atomic_fetch_add_explicit(&g_stat_fakegpu_ops, 1, memory_order_relaxed);
+        OOD_STAT_ADD(g_stat_fakegpu_ops, 1);
         if (count) *count = (int)g_fakegpu_n;
         return 0;
     }
@@ -1161,7 +1127,7 @@ static int ood_route_cudaGetDeviceCount(int *count) {
 
 static int ood_route_cudaGetDevice(int *dev) {
     if (g_fakegpu_n > 0) {
-        atomic_fetch_add_explicit(&g_stat_fakegpu_ops, 1, memory_order_relaxed);
+        OOD_STAT_ADD(g_stat_fakegpu_ops, 1);
         if (dev) *dev = g_fakegpu_cur;
         return 0;
     }
@@ -1170,7 +1136,7 @@ static int ood_route_cudaGetDevice(int *dev) {
 
 static int ood_route_cudaSetDevice(int dev) {
     if (g_fakegpu_n > 0) {
-        atomic_fetch_add_explicit(&g_stat_fakegpu_ops, 1, memory_order_relaxed);
+        OOD_STAT_ADD(g_stat_fakegpu_ops, 1);
         if (dev < 0 || (uint32_t)dev >= g_fakegpu_n) return 101 /* cudaErrorInvalidDevice */;
         g_fakegpu_cur = dev;
         return 0;
@@ -1203,7 +1169,7 @@ typedef struct {
 
 static int ood_route_cudaGetDeviceProperties(void *prop, int dev) {
     if (g_fakegpu_n > 0) {
-        atomic_fetch_add_explicit(&g_stat_fakegpu_ops, 1, memory_order_relaxed);
+        OOD_STAT_ADD(g_stat_fakegpu_ops, 1);
         if (!prop || dev < 0 || (uint32_t)dev >= g_fakegpu_n) return 101;
         ood_cuda_dev_prop_head_t *p = (ood_cuda_dev_prop_head_t *)prop;
         memset(p, 0, sizeof(*p));
@@ -1229,7 +1195,7 @@ static int ood_route_cudaGetDeviceProperties(void *prop, int dev) {
 
 static int ood_route_cudaDeviceGetAttribute(int *val, int attr, int dev) {
     if (g_fakegpu_n > 0) {
-        atomic_fetch_add_explicit(&g_stat_fakegpu_ops, 1, memory_order_relaxed);
+        OOD_STAT_ADD(g_stat_fakegpu_ops, 1);
         if (!val) return 1;
         switch (attr) {
             case 1:  *val = 1024; break;  /* maxThreadsPerBlock */
@@ -1247,7 +1213,7 @@ static int ood_route_cudaDeviceGetAttribute(int *val, int attr, int dev) {
 
 static int ood_route_cudaMalloc(void **devPtr, size_t size) {
     if (g_fakegpu_n > 0) {
-        atomic_fetch_add_explicit(&g_stat_fakegpu_ops, 1, memory_order_relaxed);
+        OOD_STAT_ADD(g_stat_fakegpu_ops, 1);
         if (!devPtr) return 1;
         size_t aligned_sz = (size == 0) ? 64u : ((size + 63u) & ~(size_t)63u);
         *devPtr = aligned_alloc(64, aligned_sz);
@@ -1258,7 +1224,7 @@ static int ood_route_cudaMalloc(void **devPtr, size_t size) {
 
 static int ood_route_cudaFree(void *devPtr) {
     if (g_fakegpu_n > 0) {
-        atomic_fetch_add_explicit(&g_stat_fakegpu_ops, 1, memory_order_relaxed);
+        OOD_STAT_ADD(g_stat_fakegpu_ops, 1);
         free(devPtr);
         return 0;
     }
@@ -1268,7 +1234,7 @@ static int ood_route_cudaFree(void *devPtr) {
 static int ood_route_cudaMemcpy(void *dst, const void *src, size_t count, int kind) {
     (void)kind;
     if (g_fakegpu_n > 0) {
-        atomic_fetch_add_explicit(&g_stat_fakegpu_ops, 1, memory_order_relaxed);
+        OOD_STAT_ADD(g_stat_fakegpu_ops, 1);
         if (dst && src && dst != src && count > 0) memcpy(dst, src, count);
         return 0;
     }
@@ -1283,7 +1249,7 @@ static int ood_route_cudaMemcpyAsync(void *dst, const void *src, size_t count, i
 
 static int ood_route_cudaMemset(void *devPtr, int val, size_t count) {
     if (g_fakegpu_n > 0) {
-        atomic_fetch_add_explicit(&g_stat_fakegpu_ops, 1, memory_order_relaxed);
+        OOD_STAT_ADD(g_stat_fakegpu_ops, 1);
         if (devPtr && count > 0) memset(devPtr, val, count);
         return 0;
     }
@@ -1298,7 +1264,7 @@ static int ood_route_cudaMemsetAsync(void *devPtr, int val, size_t count, void *
 
 static int ood_route_cudaStreamCreate(void **pStream) {
     if (g_fakegpu_n > 0) {
-        atomic_fetch_add_explicit(&g_stat_fakegpu_ops, 1, memory_order_relaxed);
+        OOD_STAT_ADD(g_stat_fakegpu_ops, 1);
         if (pStream) *pStream = (void *)(uintptr_t)0x57EA0001ull;
         return 0;
     }
@@ -1313,7 +1279,7 @@ static int ood_route_cudaStreamCreateWithFlags(void **pStream, unsigned int flag
 
 static int ood_route_cudaStreamDestroy(void *stream) {
     if (g_fakegpu_n > 0) {
-        atomic_fetch_add_explicit(&g_stat_fakegpu_ops, 1, memory_order_relaxed);
+        OOD_STAT_ADD(g_stat_fakegpu_ops, 1);
         return 0;
     }
     return g_host_cudaStreamDestroy ? g_host_cudaStreamDestroy(stream) : 35;
@@ -1326,7 +1292,7 @@ static int ood_route_cudaGetLastError(void) {
 
 static int ood_route_cublasCreate(void **handle) {
     if (g_fakegpu_n > 0) {
-        atomic_fetch_add_explicit(&g_stat_fakegpu_ops, 1, memory_order_relaxed);
+        OOD_STAT_ADD(g_stat_fakegpu_ops, 1);
         if (handle) *handle = (void *)(uintptr_t)0xCB1A5001ull;
         return 0;
     }
@@ -1335,7 +1301,7 @@ static int ood_route_cublasCreate(void **handle) {
 
 static int ood_route_cublasDestroy(void *handle) {
     if (g_fakegpu_n > 0) {
-        atomic_fetch_add_explicit(&g_stat_fakegpu_ops, 1, memory_order_relaxed);
+        OOD_STAT_ADD(g_stat_fakegpu_ops, 1);
         return 0;
     }
     return g_host_cublasDestroy ? g_host_cublasDestroy(handle) : 1;
@@ -1343,7 +1309,7 @@ static int ood_route_cublasDestroy(void *handle) {
 
 static int ood_route_cublasSetStream(void *handle, void *stream) {
     if (g_fakegpu_n > 0) {
-        atomic_fetch_add_explicit(&g_stat_fakegpu_ops, 1, memory_order_relaxed);
+        OOD_STAT_ADD(g_stat_fakegpu_ops, 1);
         return 0;
     }
     return g_host_cublasSetStream ? g_host_cublasSetStream(handle, stream) : 1;
@@ -1355,9 +1321,9 @@ static int ood_route_cublasSgemm(
     const float *alpha, const float *A, int lda,
     const float *B, int ldb, const float *beta, float *C, int ldc
 ) {
-    atomic_fetch_add_explicit(&g_stat_cublas_gemms, 1, memory_order_relaxed);
+    OOD_STAT_ADD(g_stat_cublas_gemms, 1);
     if (g_fakegpu_n > 0 || !g_host_cublasSgemm) {
-        atomic_fetch_add_explicit(&g_stat_fakegpu_ops, 1, memory_order_relaxed);
+        OOD_STAT_ADD(g_stat_fakegpu_ops, 1);
         ood_cpu_pool_t *pool = ood_engine_shared_pool();
         ood_gemm_trans_t ta = (transa == 0) ? OOD_GEMM_NO_TRANS : OOD_GEMM_TRANS;
         ood_gemm_trans_t tb = (transb == 0) ? OOD_GEMM_NO_TRANS : OOD_GEMM_TRANS;
@@ -1395,9 +1361,9 @@ static int ood_route_cublasSgemmBatched(
     const float *const Barr[], int ldb, const float *beta,
     float *const Carr[], int ldc, int batchCount
 ) {
-    atomic_fetch_add_explicit(&g_stat_cublas_gemms, (uint64_t)(batchCount > 0 ? batchCount : 1), memory_order_relaxed);
+    OOD_STAT_ADD(g_stat_cublas_gemms, (uint64_t)(batchCount > 0 ? batchCount : 1));
     if (g_fakegpu_n > 0 || !g_host_cublasSgemmBatched) {
-        atomic_fetch_add_explicit(&g_stat_fakegpu_ops, 1, memory_order_relaxed);
+        OOD_STAT_ADD(g_stat_fakegpu_ops, 1);
         if (batchCount <= 0) return 0;
         ood_cublas_batch_ctx_t bc = {
             .transa = transa, .transb = transb, .m = m, .n = n, .k = k,
@@ -1416,23 +1382,23 @@ static int ood_route_cublasSgemmBatched(
 /* --- Zero-Trap GPU C ABI Passthrough Handlers --- */
 
 static void ood_passthrough_vkCmdDispatch(void *cmd, uint32_t gx, uint32_t gy, uint32_t gz) {
-    atomic_fetch_add_explicit(&g_stat_vk_dispatches, 1, memory_order_relaxed);
-    atomic_fetch_add_explicit(&g_stat_vk_workgroups, (uint64_t)gx * (uint64_t)gy * (uint64_t)gz, memory_order_relaxed);
+    OOD_STAT_ADD(g_stat_vk_dispatches, 1);
+    OOD_STAT_ADD(g_stat_vk_workgroups, (uint64_t)gx * (uint64_t)gy * (uint64_t)gz);
     g_host_vkCmdDispatch(cmd, gx, gy, gz);
 }
 
 static int ood_passthrough_vkQueueSubmit(void *queue, uint32_t submitCount, const void *pSubmits, uint64_t fence) {
-    atomic_fetch_add_explicit(&g_stat_vk_submits, (uint64_t)(submitCount ? submitCount : 1u), memory_order_relaxed);
+    OOD_STAT_ADD(g_stat_vk_submits, (uint64_t)(submitCount ? submitCount : 1u));
     return g_host_vkQueueSubmit(queue, submitCount, pSubmits, fence);
 }
 
 static int ood_passthrough_vkQueueWaitIdle(void *queue) {
-    atomic_fetch_add_explicit(&g_stat_vk_waits, 1, memory_order_relaxed);
+    OOD_STAT_ADD(g_stat_vk_waits, 1);
     return g_host_vkQueueWaitIdle(queue);
 }
 
 static int ood_passthrough_vkDeviceWaitIdle(void *dev) {
-    atomic_fetch_add_explicit(&g_stat_vk_waits, 1, memory_order_relaxed);
+    OOD_STAT_ADD(g_stat_vk_waits, 1);
     return g_host_vkDeviceWaitIdle(dev);
 }
 
@@ -1460,25 +1426,25 @@ static void *ood_passthrough_vkGetDeviceProcAddr(void *dev, const char *pName) {
 
 static int ood_passthrough_cudaLaunchKernel(const void *func, ood_dim3_t gridDim, ood_dim3_t blockDim,
                                             void **args, size_t sharedMem, void *stream) {
-    atomic_fetch_add_explicit(&g_stat_cuda_launches, 1, memory_order_relaxed);
+    OOD_STAT_ADD(g_stat_cuda_launches, 1);
     return g_host_cudaLaunchKernel(func, gridDim, blockDim, args, sharedMem, stream);
 }
 
 static int ood_passthrough_cuLaunchKernel(void *f, uint32_t gx, uint32_t gy, uint32_t gz,
                                           uint32_t bx, uint32_t by, uint32_t bz,
                                           uint32_t smem, void *stream, void **params, void **extra) {
-    atomic_fetch_add_explicit(&g_stat_cuda_launches, 1, memory_order_relaxed);
+    OOD_STAT_ADD(g_stat_cuda_launches, 1);
     return g_host_cuLaunchKernel(f, gx, gy, gz, bx, by, bz, smem, stream, params, extra);
 }
 
 static int ood_passthrough_cudaStreamSync(void *stream) {
-    atomic_fetch_add_explicit(&g_stat_cuda_syncs, 1, memory_order_relaxed);
+    OOD_STAT_ADD(g_stat_cuda_syncs, 1);
     if (g_fakegpu_n > 0 || !g_host_cudaStreamSync) return 0;
     return g_host_cudaStreamSync(stream);
 }
 
 static int ood_passthrough_cudaDeviceSync(void) {
-    atomic_fetch_add_explicit(&g_stat_cuda_syncs, 1, memory_order_relaxed);
+    OOD_STAT_ADD(g_stat_cuda_syncs, 1);
     if (g_fakegpu_n > 0 || !g_host_cudaDeviceSync) return 0;
     return g_host_cudaDeviceSync();
 }
@@ -1487,7 +1453,7 @@ static int ood_passthrough_cublasGemmBatchedEx(void *h, int ta, int tb, int m, i
                                                const void *alpha, const void *const A[], int At, int lda,
                                                const void *const B[], int Bt, int ldb, const void *beta,
                                                void *const C[], int Ct, int ldc, int batch, int ct, int algo) {
-    atomic_fetch_add_explicit(&g_stat_cublas_gemms, (uint64_t)(batch > 0 ? batch : 1), memory_order_relaxed);
+    OOD_STAT_ADD(g_stat_cublas_gemms, (uint64_t)(batch > 0 ? batch : 1));
     if ((g_fakegpu_n > 0 || !g_host_cublasGemmBatchedEx) && At == 0 && Bt == 0 && Ct == 0 /* CUDA_R_32F */) {
         return ood_route_cublasSgemmBatched(h, ta, tb, m, n, k, (const float *)alpha,
                                             (const float *const *)A, lda,
@@ -1500,7 +1466,7 @@ static int ood_passthrough_cublasGemmBatchedEx(void *h, int ta, int tb, int m, i
 static int ood_passthrough_clEnqueueNDRange(void *cq, void *kern, uint32_t dim,
                                             const size_t *goff, const size_t *gwork, const size_t *lwork,
                                             uint32_t nev, const void *wlist, void *ev) {
-    atomic_fetch_add_explicit(&g_stat_cl_enqueues, 1, memory_order_relaxed);
+    OOD_STAT_ADD(g_stat_cl_enqueues, 1);
     return g_host_clEnqueueNDRange(cq, kern, dim, goff, gwork, lwork, nev, wlist, ev);
 }
 
@@ -1755,9 +1721,7 @@ static ood_cabi_route_t g_cabi_routes[] = {
     { "GOMP_loop_end",                                (void *)GOMP_loop_end, NULL },
     { "GOMP_loop_end_nowait",                         (void *)GOMP_loop_end_nowait, NULL },
     /* Zero-trap Host-Passthrough & Dynamic-Linker Control Plane C ABI routes */
-    { "pthread_create",                               (void *)ood_passthrough_pthread_create,     (void **)&g_host_pthread_create },
     { "pthread_setname_np",                           (void *)ood_passthrough_pthread_setname_np, (void **)&g_host_pthread_setname_np },
-    { "pthread_mutex_lock",                           (void *)ood_passthrough_pthread_mutex_lock, (void **)&g_host_pthread_mutex_lock },
     { "readlink",                                     (void *)ood_passthrough_readlink,           (void **)&g_host_readlink },
     { "readlinkat",                                   (void *)ood_passthrough_readlinkat,         (void **)&g_host_readlinkat },
     { "__readlink_chk",                               (void *)ood_passthrough_readlink_chk,       (void **)&g_host_readlink_chk },
@@ -1826,8 +1790,18 @@ static ood_cabi_route_t g_cabi_routes[] = {
 };
 
 static ood_cabi_route_t *ood_lookup_cabi_route(const char *sym_name) {
+    if (!sym_name || !sym_name[0]) return NULL;
+    char c0 = sym_name[0];
+    /* Fast O(1) first-char reject for the ~99% of ELF symbols not in g_cabi_routes */
+    switch (c0) {
+        case 'G': case 'o': case 'p': case 'r': case '_': case 'd':
+        case 's': case 'g': case 'v': case 'c': case 'e':
+            break;
+        default:
+            return NULL;
+    }
     for (size_t i = 0; g_cabi_routes[i].name != NULL; i++) {
-        if (ood_cstr_eq(sym_name, g_cabi_routes[i].name)) {
+        if (g_cabi_routes[i].name[0] == c0 && ood_cstr_eq(sym_name, g_cabi_routes[i].name)) {
             return &g_cabi_routes[i];
         }
     }
@@ -1931,6 +1905,23 @@ static size_t ood_rewire_one_elf(const Elf64_Dyn *dyn, uintptr_t bias, struct r_
     return patched;
 }
 
+#define OOD_REWIRED_SET_CAP 512u
+static const Elf64_Dyn *g_rewired_lds[OOD_REWIRED_SET_CAP];
+
+static bool ood_rewired_set_contains_or_insert(const Elf64_Dyn *ld) {
+    uintptr_t h = ((uintptr_t)ld >> 4) ^ ((uintptr_t)ld >> 13);
+    uint32_t mask = OOD_REWIRED_SET_CAP - 1u;
+    for (uint32_t probe = 0; probe < OOD_REWIRED_SET_CAP; probe++) {
+        uint32_t idx = (uint32_t)(h + probe) & mask;
+        if (g_rewired_lds[idx] == ld) return true;
+        if (g_rewired_lds[idx] == NULL) {
+            g_rewired_lds[idx] = ld;
+            return false;
+        }
+    }
+    return false;
+}
+
 static size_t ood_rewire_all_objects_locked(size_t *out_objs) {
     size_t total_slots = 0;
     size_t objects_patched = 0;
@@ -1940,6 +1931,7 @@ static size_t ood_rewire_all_objects_locked(size_t *out_objs) {
     }
     for (struct link_map *lm = g_rdebug->r_map->l_next; lm != NULL; lm = lm->l_next) {
         if (!lm->l_ld || ood_is_system_runtime_so(lm->l_name)) continue;
+        if (ood_rewired_set_contains_or_insert(lm->l_ld)) continue;
         size_t p = ood_rewire_one_elf(lm->l_ld, (uintptr_t)lm->l_addr, NULL);
         if (p > 0) {
             total_slots += p;
@@ -2060,21 +2052,19 @@ static int ood_libc_start_main(int (*main_fn)(int, char **, char **),
         uint64_t vkwai = atomic_load_explicit(&g_stat_vk_waits, memory_order_relaxed);
         uint64_t cl = atomic_load_explicit(&g_stat_cl_enqueues, memory_order_relaxed);
         uint64_t cu = atomic_load_explicit(&g_stat_cuda_launches, memory_order_relaxed);
-        uint64_t pt = atomic_load_explicit(&g_stat_host_forwards, memory_order_relaxed);
         uint64_t dl = atomic_load_explicit(&g_stat_dlopen_rewires, memory_order_relaxed);
-        uint64_t ms = atomic_load_explicit(&g_stat_mtx_spin_wins, memory_order_relaxed);
         uint64_t fq = atomic_load_explicit(&g_stat_fakecpu_queries, memory_order_relaxed);
         uint64_t gm = atomic_load_explicit(&g_stat_gemm_calls, memory_order_relaxed);
         uint64_t gmd = atomic_load_explicit(&g_stat_gemm_dual_i8, memory_order_relaxed);
         uint64_t fgo = atomic_load_explicit(&g_stat_fakegpu_ops, memory_order_relaxed);
         uint64_t cbg = atomic_load_explicit(&g_stat_cublas_gemms, memory_order_relaxed);
         fprintf(stderr,
-                "[libood_linker] exit telemetry | vk_dispatch=%llu (wg=%llu) | vk_submit=%llu | vk_wait=%llu | mtx_spin_wins=%llu | fakecpu_q=%llu | fakegpu_ops=%llu | gemm_calls=%llu (dual_i8=%llu) | cublas_gemms=%llu | cl_enqueue=%llu | cuda_launch=%llu | pthread_fwd=%llu | dlopen_rewires=%llu\n",
+                "[libood_linker] exit telemetry | vk_dispatch=%llu (wg=%llu) | vk_submit=%llu | vk_wait=%llu | fakecpu_q=%llu | fakegpu_ops=%llu | gemm_calls=%llu (dual_i8=%llu) | cublas_gemms=%llu | cl_enqueue=%llu | cuda_launch=%llu | dlopen_rewires=%llu\n",
                 (unsigned long long)vkd, (unsigned long long)vkw,
-                (unsigned long long)vks, (unsigned long long)vkwai, (unsigned long long)ms, (unsigned long long)fq,
+                (unsigned long long)vks, (unsigned long long)vkwai, (unsigned long long)fq,
                 (unsigned long long)fgo, (unsigned long long)gm, (unsigned long long)gmd, (unsigned long long)cbg,
                 (unsigned long long)cl, (unsigned long long)cu,
-                (unsigned long long)pt, (unsigned long long)dl);
+                (unsigned long long)dl);
         fflush(stderr);
     }
     exit(rc);
@@ -2418,7 +2408,7 @@ static void *ood_dlopen_with_runpath(const char *soname, const char *runpath) {
                 cand[dlen] = '/';
                 strcpy(cand + dlen + 1, soname);
                 if (access(cand, R_OK) == 0) {
-                    void *h = dlopen(cand, RTLD_NOW | RTLD_GLOBAL);
+                    void *h = dlopen(cand, RTLD_LAZY | RTLD_GLOBAL);
                     if (h) return h;
                 }
             }
@@ -2426,7 +2416,7 @@ static void *ood_dlopen_with_runpath(const char *soname, const char *runpath) {
             p = colon + 1;
         }
     }
-    return dlopen(soname, RTLD_NOW | RTLD_GLOBAL);
+    return dlopen(soname, RTLD_LAZY | RTLD_GLOBAL);
 }
 
 static void *ood_single_linker_resolve(const char *name, const Elf64_Sym *sym, uintptr_t bias,
@@ -2638,7 +2628,7 @@ void __attribute__((noreturn)) ood_elf_load_and_jump(int target_argc, char **tar
     const char *env_dual = getenv("OOD_FORCE_DUAL_LD");
     bool force_dual_ld = (env_dual && env_dual[0] == '1');
 
-    if (ood_map_elf_image(g_target_realpath, &g_active_target, true, true) != 0) {
+    if (ood_map_elf_image(g_target_realpath, &g_active_target, verbose != 0, true) != 0) {
         _exit(127);
     }
 
@@ -2680,6 +2670,8 @@ void __attribute__((noreturn)) ood_elf_load_and_jump(int target_argc, char **tar
             fflush(stderr);
         }
     } else if (g_active_target.has_interp) {
+        extern void ood_engine_preinit(void);
+        ood_engine_preinit();
         ood_loaded_elf_t interp_elf;
         if (ood_map_elf_image(g_active_target.interp_path, &interp_elf, false, false) != 0) {
             _exit(127);
@@ -2778,7 +2770,8 @@ void __attribute__((noreturn)) ood_elf_load_and_jump(int target_argc, char **tar
     auxv[n_auxv++] = (Elf64_auxv_t){ AT_OOD_ABI, { .a_val = (uint64_t)(uintptr_t)ood_get_abi_v1() } };
     auxv[n_auxv++] = (Elf64_auxv_t){ AT_NULL,    { .a_val = 0 } };
 
-    size_t extra_env = (has_bind_now ? 0u : 1u) + (inject_ld_lib ? 1u : 0u);
+    bool need_bind_now = (!use_single_linker && g_active_target.has_interp && !has_bind_now);
+    size_t extra_env = (need_bind_now ? 1u : 0u) + (inject_ld_lib ? 1u : 0u);
     size_t total_qwords = 1u + (size_t)target_argc + 1u + (size_t)envc + extra_env + 1u + n_auxv * 2u;
     uint64_t *frame = (uint64_t *)((uintptr_t)(sp - total_qwords * 8u) & ~15ull);
 
@@ -2794,7 +2787,7 @@ void __attribute__((noreturn)) ood_elf_load_and_jump(int target_argc, char **tar
         }
     }
     if (inject_ld_lib) frame[idx++] = (uint64_t)(uintptr_t)merged_ld_lib;
-    if (!has_bind_now) frame[idx++] = (uint64_t)(uintptr_t)bind_now_env;
+    if (need_bind_now) frame[idx++] = (uint64_t)(uintptr_t)bind_now_env;
     frame[idx++] = 0;
     for (size_t i = 0; i < n_auxv; i++) {
         frame[idx++] = auxv[i].a_type;

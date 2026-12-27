@@ -1040,7 +1040,6 @@ static void __attribute__((used, noreturn)) ood_engine_main(int argc, char **arg
         char depth_buf[16];
         snprintf(depth_buf, sizeof(depth_buf), "%d", depth);
         setenv("OOD_CHAIN_DEPTH", depth_buf, 1);
-        ood_engine_preinit();
         ood_dispatch_universal(argc - argi, &argv[argi], environ, verbose_flag);
     }
 

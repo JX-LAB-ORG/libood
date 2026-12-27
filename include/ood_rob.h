@@ -2211,6 +2211,28 @@ static void ood_disj_keys_worker(uint32_t wid, uint32_t num_slots, void *vctx) {
         uint32_t n_my = 0u;
         const uint8_t *p = kb + c0 * stride;
 
+        if (!wfn && !do_pf) {
+            if (nt_mask != 0u) {
+                for (uint64_t seq = c0; seq < c1; seq++, p += stride) {
+                    uint32_t oid;
+                    memcpy(&oid, p, sizeof(uint32_t));
+                    my_ops[n_my] = seq;
+                    n_my += (uint32_t)(((oid >> bshift) & nt_mask) == wid);
+                }
+            } else {
+                for (uint64_t seq = c0; seq < c1; seq++, p += stride) {
+                    uint32_t oid;
+                    memcpy(&oid, p, sizeof(uint32_t));
+                    my_ops[n_my] = seq;
+                    n_my += (uint32_t)(((oid >> bshift) % nt) == wid);
+                }
+            }
+            for (uint32_t i = 0u; i < n_my; i++) {
+                op(my_ops[i], &dctx, uarg);
+            }
+            continue;
+        }
+
         if (nt_mask != 0u) {
             for (uint64_t seq = c0; seq < c1; seq++, p += stride) {
                 uint32_t oid;
