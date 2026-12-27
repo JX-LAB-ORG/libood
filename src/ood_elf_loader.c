@@ -281,8 +281,6 @@ static int               g_fakegpu_cur    = 0;
 static int               g_gemm_mode      = 0; /* 0=fp32, 1=dual_i8, 2=pure_i8, 3=q4_0 */
 #define OOD_FAKEGPU_DL_HANDLE ((void *)(uintptr_t)0xFACC0DE1ull)
 static int               g_num_logical_cpus = 1;
-static uint64_t          g_main_core_mask   = 1ull;
-static uint64_t          g_bg_core_mask     = 0ull;
 static char              g_target_realpath[PATH_MAX];
 static size_t            g_target_realpath_len = 0;
 static char              g_target_dir[PATH_MAX];
@@ -2611,28 +2609,8 @@ void __attribute__((noreturn)) ood_elf_load_and_jump(int target_argc, char **tar
         snprintf(g_target_dir, sizeof(g_target_dir), ".");
     }
 
-    /* Detect SMT topology */
-    ood_smt_topology_t topo;
-    ood_smt_detect(&topo);
-    g_num_logical_cpus = (topo.num_logical > 0) ? topo.num_logical : 1;
-    {
-        int n = (g_num_logical_cpus > 64) ? 64 : g_num_logical_cpus;
-        uint64_t all = (n >= 64) ? ~0ull : ((1ull << n) - 1ull);
-        g_main_core_mask = 1ull;
-        g_bg_core_mask   = (n >= 2) ? (all & ~1ull) : 0ull;
-        if (topo.mode == OOD_SMT_TRUE_SHARED && n >= 4) {
-            for (int p = 0; p < topo.num_pairs; p++) {
-                int sib = -1;
-                if (topo.pairs[p].ht0 == 0) sib = topo.pairs[p].ht1;
-                else if (topo.pairs[p].ht1 == 0) sib = topo.pairs[p].ht0;
-                if (sib > 0 && sib < n) {
-                    uint64_t without_sib = g_bg_core_mask & ~(1ull << sib);
-                    if (without_sib != 0) g_bg_core_mask = without_sib;
-                    break;
-                }
-            }
-        }
-    }
+    long n_onln = sysconf(_SC_NPROCESSORS_ONLN);
+    g_num_logical_cpus = (n_onln > 0) ? (int)n_onln : 1;
     const char *env_pin = getenv("OOD_ENGINE_PIN");
     g_loader_pin_smt = (env_pin && env_pin[0] == '1') ? 1 : 0;
     const char *env_fc = getenv("OOD_FAKE_CPU");
