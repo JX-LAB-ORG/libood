@@ -13,6 +13,9 @@
 #include <string.h>
 #include <math.h>
 #include <time.h>
+#if defined(__AVX512F__) || defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846f
@@ -238,9 +241,9 @@ static inline void pt_ss_free(PtSsimdState *st, void *ctx) { (void)st; (void)ctx
 
 static inline void pt_ss_load(PtSsimdState *st, uint32_t i, size_t ray_id, void *vctx) {
     PtCtx *pc = (PtCtx *)vctx;
-    size_t npix = (size_t)pc->w * (size_t)pc->h;
-    int s = (int)(ray_id / npix);
-    size_t pid = ray_id % npix;
+    size_t spp = (size_t)pc->spp;
+    size_t pid = ray_id / spp;
+    int s = (int)(ray_id % spp);
     int x = (int)(pid % (size_t)pc->w), y = (int)(pid / (size_t)pc->w);
     uint32_t rng = pcg_hash((uint32_t)pid * 1973u + (uint32_t)s * 9277u + 26699u);
     float u = ((float)x + rand01(&rng)) / (float)pc->w;
@@ -266,7 +269,112 @@ static inline void pt_ss_step(PtSsimdState *st, uint32_t active, uint8_t *alive,
 
     for (uint32_t i = 0; i < active; i++) { bt[i] = 1e20f; hi[i] = -1; }
 
-    /* Broadcast each sphere across all 64 active rays -> pure AVX-512 branchless intersection! */
+    /* True IEEE-754 SIMD sphere intersection with zero-hit mask skip (avoids libm sqrtf errno barrier!) */
+#if defined(__AVX512F__)
+    const __m512 vzero = _mm512_setzero_ps();
+    const __m512 veps  = _mm512_set1_ps(0.001f);
+    uint32_t vec_end = active & ~15u;
+    for (int s = 0; s < nsp; s++) {
+        __m512 vcx = _mm512_set1_ps(g_scene.cx[s]);
+        __m512 vcy = _mm512_set1_ps(g_scene.cy[s]);
+        __m512 vcz = _mm512_set1_ps(g_scene.cz[s]);
+        __m512 vr2 = _mm512_set1_ps(g_scene.r2[s]);
+        __m512i vs = _mm512_set1_epi32(s);
+        for (uint32_t i = 0; i < vec_end; i += 16u) {
+            __m512 ocx = _mm512_sub_ps(_mm512_load_ps(rox + i), vcx);
+            __m512 ocy = _mm512_sub_ps(_mm512_load_ps(roy + i), vcy);
+            __m512 ocz = _mm512_sub_ps(_mm512_load_ps(roz + i), vcz);
+            __m512 b   = _mm512_add_ps(_mm512_add_ps(_mm512_mul_ps(ocx, _mm512_load_ps(rdx + i)),
+                                                     _mm512_mul_ps(ocy, _mm512_load_ps(rdy + i))),
+                                       _mm512_mul_ps(ocz, _mm512_load_ps(rdz + i)));
+            __m512 c   = _mm512_sub_ps(_mm512_add_ps(_mm512_add_ps(_mm512_mul_ps(ocx, ocx),
+                                                                   _mm512_mul_ps(ocy, ocy)),
+                                                     _mm512_mul_ps(ocz, ocz)), vr2);
+            __m512 disc = _mm512_sub_ps(_mm512_mul_ps(b, b), c);
+            __mmask16 m_hit = _mm512_cmp_ps_mask(disc, vzero, _CMP_GT_OQ);
+            if (!m_hit) continue;
+            __m512 sq = _mm512_maskz_sqrt_ps(m_hit, disc);
+            __m512 nb = _mm512_sub_ps(vzero, b);
+            __m512 t0 = _mm512_sub_ps(nb, sq);
+            __m512 t1 = _mm512_add_ps(nb, sq);
+            __mmask16 m_t0 = _mm512_cmp_ps_mask(t0, veps, _CMP_GT_OQ);
+            __m512 t = _mm512_mask_blend_ps(m_t0, t1, t0);
+            __m512 cur_bt = _mm512_load_ps(bt + i);
+            __mmask16 m_close = m_hit & _mm512_cmp_ps_mask(t, veps, _CMP_GT_OQ)
+                                      & _mm512_cmp_ps_mask(t, cur_bt, _CMP_LT_OQ);
+            if (m_close) {
+                _mm512_store_ps(bt + i, _mm512_mask_blend_ps(m_close, cur_bt, t));
+                _mm512_store_si512(hi + i, _mm512_mask_blend_epi32(m_close, _mm512_load_si512(hi + i), vs));
+            }
+        }
+        float scx = g_scene.cx[s], scy = g_scene.cy[s], scz = g_scene.cz[s], sr2 = g_scene.r2[s];
+        for (uint32_t i = vec_end; i < active; i++) {
+            float ocx = rox[i] - scx, ocy = roy[i] - scy, ocz = roz[i] - scz;
+            float b = ocx*rdx[i] + ocy*rdy[i] + ocz*rdz[i];
+            float c = ocx*ocx + ocy*ocy + ocz*ocz - sr2;
+            float disc = b*b - c;
+            if (disc > 0.0f) {
+                float sq = sqrtf(disc);
+                float t = -b - sq;
+                if (t <= 0.001f) t = -b + sq;
+                if (t > 0.001f && t < bt[i]) { bt[i] = t; hi[i] = s; }
+            }
+        }
+    }
+#elif defined(__AVX2__)
+    const __m256 vzero = _mm256_setzero_ps();
+    const __m256 veps  = _mm256_set1_ps(0.001f);
+    uint32_t vec_end = active & ~7u;
+    for (int s = 0; s < nsp; s++) {
+        __m256 vcx = _mm256_set1_ps(g_scene.cx[s]);
+        __m256 vcy = _mm256_set1_ps(g_scene.cy[s]);
+        __m256 vcz = _mm256_set1_ps(g_scene.cz[s]);
+        __m256 vr2 = _mm256_set1_ps(g_scene.r2[s]);
+        __m256 vs  = _mm256_castsi256_ps(_mm256_set1_epi32(s));
+        for (uint32_t i = 0; i < vec_end; i += 8u) {
+            __m256 ocx = _mm256_sub_ps(_mm256_load_ps(rox + i), vcx);
+            __m256 ocy = _mm256_sub_ps(_mm256_load_ps(roy + i), vcy);
+            __m256 ocz = _mm256_sub_ps(_mm256_load_ps(roz + i), vcz);
+            __m256 b   = _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(ocx, _mm256_load_ps(rdx + i)),
+                                                     _mm256_mul_ps(ocy, _mm256_load_ps(rdy + i))),
+                                       _mm256_mul_ps(ocz, _mm256_load_ps(rdz + i)));
+            __m256 c   = _mm256_sub_ps(_mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(ocx, ocx),
+                                                                   _mm256_mul_ps(ocy, ocy)),
+                                                     _mm256_mul_ps(ocz, ocz)), vr2);
+            __m256 disc = _mm256_sub_ps(_mm256_mul_ps(b, b), c);
+            __m256 m_hit = _mm256_cmp_ps(disc, vzero, _CMP_GT_OQ);
+            if (_mm256_movemask_ps(m_hit) == 0) continue;
+            __m256 sq = _mm256_sqrt_ps(_mm256_and_ps(m_hit, disc));
+            __m256 nb = _mm256_sub_ps(vzero, b);
+            __m256 t0 = _mm256_sub_ps(nb, sq);
+            __m256 t1 = _mm256_add_ps(nb, sq);
+            __m256 m_t0 = _mm256_cmp_ps(t0, veps, _CMP_GT_OQ);
+            __m256 t = _mm256_blendv_ps(t1, t0, m_t0);
+            __m256 cur_bt = _mm256_load_ps(bt + i);
+            __m256 m_close = _mm256_and_ps(m_hit, _mm256_and_ps(
+                                 _mm256_cmp_ps(t, veps, _CMP_GT_OQ),
+                                 _mm256_cmp_ps(t, cur_bt, _CMP_LT_OQ)));
+            if (_mm256_movemask_ps(m_close) != 0) {
+                _mm256_store_ps(bt + i, _mm256_blendv_ps(cur_bt, t, m_close));
+                __m256 cur_hi = _mm256_castsi256_ps(_mm256_load_si256((const __m256i *)(hi + i)));
+                _mm256_store_si256((__m256i *)(hi + i), _mm256_castps_si256(_mm256_blendv_ps(cur_hi, vs, m_close)));
+            }
+        }
+        float scx = g_scene.cx[s], scy = g_scene.cy[s], scz = g_scene.cz[s], sr2 = g_scene.r2[s];
+        for (uint32_t i = vec_end; i < active; i++) {
+            float ocx = rox[i] - scx, ocy = roy[i] - scy, ocz = roz[i] - scz;
+            float b = ocx*rdx[i] + ocy*rdy[i] + ocz*rdz[i];
+            float c = ocx*ocx + ocy*ocy + ocz*ocz - sr2;
+            float disc = b*b - c;
+            if (disc > 0.0f) {
+                float sq = sqrtf(disc);
+                float t = -b - sq;
+                if (t <= 0.001f) t = -b + sq;
+                if (t > 0.001f && t < bt[i]) { bt[i] = t; hi[i] = s; }
+            }
+        }
+    }
+#else
     for (int s = 0; s < nsp; s++) {
         float scx = g_scene.cx[s], scy = g_scene.cy[s], scz = g_scene.cz[s], sr2 = g_scene.r2[s];
         for (uint32_t i = 0; i < active; i++) {
@@ -274,16 +382,15 @@ static inline void pt_ss_step(PtSsimdState *st, uint32_t active, uint8_t *alive,
             float b = ocx*rdx[i] + ocy*rdy[i] + ocz*rdz[i];
             float c = ocx*ocx + ocy*ocy + ocz*ocz - sr2;
             float disc = b*b - c;
-            int hit_ok = (disc > 0.0f);
-            float sq = sqrtf(hit_ok ? disc : 0.0f);
-            float t0 = -b - sq;
-            float t1 = -b + sq;
-            float t = (t0 > 0.001f) ? t0 : t1;
-            int closer = hit_ok && (t > 0.001f) && (t < bt[i]);
-            bt[i] = closer ? t : bt[i];
-            hi[i] = closer ? s : hi[i];
+            if (disc > 0.0f) {
+                float sq = sqrtf(disc);
+                float t = -b - sq;
+                if (t <= 0.001f) t = -b + sq;
+                if (t > 0.001f && t < bt[i]) { bt[i] = t; hi[i] = s; }
+            }
         }
     }
+#endif
 
     for (uint32_t i = 0; i < active; i++) {
         shade_hit(hi[i], bt[i], &st->rox[i], &st->roy[i], &st->roz[i],
@@ -296,7 +403,7 @@ static inline void pt_ss_step(PtSsimdState *st, uint32_t active, uint8_t *alive,
 
 static inline void pt_ss_store(PtSsimdState *st, uint32_t i, size_t ray_id, void *vctx) {
     PtCtx *pc = (PtCtx *)vctx;
-    size_t pid = ray_id % ((size_t)pc->w * (size_t)pc->h);
+    size_t pid = ray_id / (size_t)pc->spp;
     float *shard = (float *)ood_reducer_shard(pc->red, st->wid);
     shard[pid*3+0] += st->ax[i];
     shard[pid*3+1] += st->ay[i];
