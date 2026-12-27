@@ -1498,7 +1498,10 @@ static void ood_tom_persistent_worker(uint32_t wid, uint32_t num_slots, void *vc
                     ood_tom_exec_and_wake(tc, run_seq, &dctx, local_stk, &local_top);
                 }
                 did_work = true;
-            } else if (rb_mode || tc->wave_fn || num_slots <= 2u || next_issue == tc->total_ops || (next_issue - head) >= (OOD_TOM_ROB_SIZE >> 1)) {
+            } else if (rb_mode || tc->wave_fn || num_slots <= 2u || next_issue == tc->total_ops ||
+                       (atomic_load_explicit(&tc->ready_q.enq_pos, memory_order_relaxed) -
+                        atomic_load_explicit(&tc->ready_q.deq_pos, memory_order_relaxed)) >= num_slots ||
+                       (next_issue - head) >= (OOD_TOM_ROB_SIZE - 64u)) {
                 ood_tom_bundle_t b;
                 if (ood_tom_q_pop_bundle(&tc->ready_q, &b)) {
                     if (tc->wave_fn) {
@@ -1560,12 +1563,13 @@ static void ood_tom_persistent_worker(uint32_t wid, uint32_t num_slots, void *vc
         }
         if (atomic_load_explicit(&tc->all_done, memory_order_acquire)) break;
         idle_spins++;
-        if (idle_spins < 512u) {
+        if (idle_spins < 2048u) {
             ood_tom_pause_();
-        } else if (idle_spins < 1024u) {
-            sched_yield();
+        } else if (idle_spins < 8192u) {
+            if ((idle_spins & 63u) == 0u) sched_yield();
+            else ood_tom_pause_();
         } else {
-            struct timespec ts = { 0, 50000L }; /* 50 us: yield SMT/core on pure serial chains */
+            struct timespec ts = { 0, 20000L }; /* 20 us: yield core only on sustained serial chains */
             nanosleep(&ts, NULL);
         }
     }

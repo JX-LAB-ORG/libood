@@ -56,9 +56,6 @@ OMP_1.0 {
 LIBOOD_0.6 {
     global:
         ood_*;
-    Java_OodRobBridge_nativeTickBatch;
-    Java_io_jxlab_ood_OodRobBridge_nativeTickBatch;
-    Java_io_jxlab_ood_OodPaperPlugin_00024OodRobBridge_nativeTickBatch;
     local:
         *;
 };
