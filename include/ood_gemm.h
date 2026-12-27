@@ -163,6 +163,24 @@ void ood_quantize_f16_dual_i8(
 
 /* General IEEE-754 FP16 GEMM via equivalent Dual-INT8 VNNI/i8mm slicing (full NN/NT/TN/TT + alpha/beta):
  *   C_f32 = alpha * op(A_f16) * op(B_f16) + beta * C_f32 */
+/* Zero-Prepack Streaming FP32 -> Dual-INT8/INT8 Fused GEMM ("one fused pipeline"):
+ * Slices FP32 panels directly into L1/L2-resident VNNI/i8mm quads on-the-fly with
+ * per-panel dynamic scaling. Zero offline B packing, zero bcache, zero heap allocs.
+ *   dual = 1: Dual-INT8 (14-15 bit precision, ~1e-3 error)
+ *   dual = 0: Single-INT8 (fast ~1e-1 error)
+ * Supports all 4 NN/NT/TN/TT transpose modes, arbitrary alpha/beta and lda/ldb/ldc. */
+void ood_gemm_f32_dual_i8_stream(
+    ood_cpu_pool_t *pool,
+    ood_gemm_trans_t transA, ood_gemm_trans_t transB,
+    int M, int N, int K,
+    float alpha,
+    const float *A, int lda,
+    const float *B, int ldb,
+    float beta,
+    float *C, int ldc,
+    int dual
+);
+
 void ood_gemm_f16(
     ood_cpu_pool_t *pool,
     ood_gemm_trans_t transA, ood_gemm_trans_t transB,

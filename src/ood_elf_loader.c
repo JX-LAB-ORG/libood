@@ -1104,105 +1104,19 @@ static void ood_gemm_dispatch_cabi(
         return;
     }
 
-    bool dual_worthwhile = (g_gemm_mode == 2)
-        ? ((N >= 1024 && K >= 1024) || (M <= 128 && N >= 256 && K >= 256))
-        : ((M >= 16 && N >= 1024 && K >= 1024) || (g_num_logical_cpus <= 2 && M <= 128 && N >= 256 && K >= 256));
-    if (g_gemm_mode == 0 || !dual_worthwhile || (M <= 16 && N <= 16 && K <= 32) || alpha == 0.0f) {
+    /* Zero-prepack single-pipeline streaming FP32 -> Dual-INT8 / INT8 GEMM:
+     * no offline B packing, no bcache cold-start cliff, handles arbitrary NN/NT/TN/TT
+     * + alpha/beta + strided lda/ldb/ldc on brand-new one-shot matrices. */
+    bool stream_worthwhile = (g_gemm_mode == 2)
+        ? (M >= 32 && N >= 256 && K >= 256)
+        : (M >= 64 && N >= 256 && K >= 256);
+    if (g_gemm_mode == 0 || !stream_worthwhile || alpha == 0.0f) {
         ood_gemm_f32(pool, ta, tb, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc);
         return;
     }
 
-    uint64_t ck = ood_bcache_cksum(B, K, N, ldb, tb);
-    ood_bcache_obj_t *bobj = ood_bcache_lookup_tls_l0(B, K, N, ldb, ck, g_gemm_mode, tb);
-    if (!bobj) {
-        ood_gemm_f32(pool, ta, tb, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc);
-        return;
-    }
-    ood_gemm_i8_bpack_t bp_hi = bobj->b_hi;
-    ood_gemm_i8_bpack_t bp_lo = bobj->b_lo;
-    float sb_hi = bobj->s_hi;
-    float sb_lo = bobj->s_lo;
-
-    /* Thread-local reusable A quantization scratch (freed automatically on thread exit) */
-    ood_bcache_tls_t *btls = ood_bcache_get_tls();
-    if (!btls) {
-        ood_gemm_f32(pool, ta, tb, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc);
-        return;
-    }
-    int need_lo = (g_gemm_mode != 2);
-    size_t a_elems = (size_t)M * (size_t)K;
-    if (a_elems > btls->a_hi_cap) {
-        free(btls->a_hi);
-        size_t cap = (a_elems + 63u) & ~(size_t)63u;
-        btls->a_hi = (int8_t *)aligned_alloc(64, cap);
-        btls->a_hi_cap = btls->a_hi ? cap : 0;
-    }
-    if (need_lo && a_elems > btls->a_lo_cap) {
-        free(btls->a_lo);
-        size_t cap = (a_elems + 63u) & ~(size_t)63u;
-        btls->a_lo = (int8_t *)aligned_alloc(64, cap);
-        btls->a_lo_cap = btls->a_lo ? cap : 0;
-    }
-    int8_t *tls_a_hi = btls->a_hi;
-    int8_t *tls_a_lo = need_lo ? btls->a_lo : NULL;
-    if (!tls_a_hi || (need_lo && !tls_a_lo)) {
-        ood_gemm_f32(pool, ta, tb, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc);
-        return;
-    }
-    float sa_hi = 0.0f, sa_lo = 0.0f;
-    if (ta == OOD_GEMM_NO_TRANS && lda == K) {
-        ood_quantize_dual_i8(A, a_elems, tls_a_hi, tls_a_lo, &sa_hi, &sa_lo);
-    } else {
-        /* General TransA (A^T * B) or strided sub-matrix panel (lda != K) */
-        float amax = 0.0f;
-        int rows = (ta == OOD_GEMM_TRANS) ? K : M;
-        int cols = (ta == OOD_GEMM_TRANS) ? M : K;
-        for (int r = 0; r < rows; r++) {
-            const float *arow = A + (size_t)r * (size_t)lda;
-            for (int c = 0; c < cols; c++) {
-                float v = arow[c] < 0.0f ? -arow[c] : arow[c];
-                if (v > amax) amax = v;
-            }
-        }
-        if (amax < 1e-12f) {
-            memset(tls_a_hi, 0, a_elems);
-            if (tls_a_lo) memset(tls_a_lo, 0, a_elems);
-            sa_hi = 1.0f; sa_lo = 1.0f;
-        } else {
-            double s_hi_d = (double)amax / 127.0;
-            double inv_hi_d = 127.0 / (double)amax;
-            double s_lo_d = s_hi_d / 128.0;
-            double inv_lo_d = 128.0 / s_hi_d;
-            sa_hi = (float)s_hi_d;
-            sa_lo = (float)s_lo_d;
-            for (int m = 0; m < M; m++) {
-                int8_t *dh = tls_a_hi + (size_t)m * (size_t)K;
-                int8_t *dl = tls_a_lo ? (tls_a_lo + (size_t)m * (size_t)K) : NULL;
-                for (int k = 0; k < K; k++) {
-                    double v = (ta == OOD_GEMM_TRANS)
-                        ? (double)A[(size_t)k * (size_t)lda + m]
-                        : (double)A[(size_t)m * (size_t)lda + k];
-                    double qhd = v * inv_hi_d;
-                    int qh = (qhd >= 0.0) ? (int)(qhd + 0.5) : (int)(qhd - 0.5);
-                    if (qh > 127) qh = 127; else if (qh < -128) qh = -128;
-                    dh[k] = (int8_t)qh;
-                    if (dl) {
-                        double qld = (v - (double)qh * s_hi_d) * inv_lo_d;
-                        int ql = (qld >= 0.0) ? (int)(qld + 0.5) : (int)(qld - 0.5);
-                        if (ql > 127) ql = 127; else if (ql < -128) ql = -128;
-                        dl[k] = (int8_t)ql;
-                    }
-                }
-            }
-        }
-    }
-    if (g_gemm_mode == 2) {
-        ood_gemm_i8_prepacked_ex(pool, M, N, K, tls_a_hi, K, &bp_hi,
-                                 sa_hi * sb_hi * alpha, beta, C, ldc);
-    } else {
-        ood_gemm_dual_i8_fused_ex(pool, M, N, K, tls_a_hi, tls_a_lo, K, &bp_hi, &bp_lo,
-                                  sa_hi * sb_hi * alpha, sa_hi * sb_lo * alpha, beta, C, ldc);
-    }
+    ood_gemm_f32_dual_i8_stream(pool, ta, tb, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc,
+                                (g_gemm_mode == 1) ? 1 : 0);
     OOD_STAT_ADD(g_stat_gemm_dual_i8, 1);
 }
 

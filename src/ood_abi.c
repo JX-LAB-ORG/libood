@@ -453,23 +453,10 @@ static void ood_abi_gemm_i8_f32_impl(int M, int N, int K,
                                      float *C, int ldc) {
     ood_cpu_pool_t *pool = ood_abi_ensure_pool();
 #if (defined(__AVX512VNNI__) && defined(__AVX512F__)) || (defined(__aarch64__) && (defined(__ARM_FEATURE_MATMUL_INT8) || defined(__ARM_FEATURE_DOTPROD)))
-    if (M >= 64 && N >= 256 && K >= 256) {
-        ood_gemm_i8_bpack_t bp;
-        if (ood_gemm_i8_pack_b_f32_pc(K, N, OOD_GEMM_NO_TRANS, B, ldb, &bp) == 0) {
-            int8_t *a_i8 = (int8_t *)malloc((size_t)M * (size_t)K);
-            float  *r_sc = (float *)malloc((size_t)M * sizeof(float));
-            if (a_i8 && r_sc) {
-                ood_quantize_rows_i8(A, M, K, lda, a_i8, r_sc);
-                ood_gemm_i8_prepacked_pc(pool, M, N, K, a_i8, K, r_sc, &bp, C, ldc);
-                free(a_i8);
-                free(r_sc);
-                ood_gemm_i8_free_b(&bp);
-                return;
-            }
-            free(a_i8);
-            free(r_sc);
-            ood_gemm_i8_free_b(&bp);
-        }
+    if (M >= 32 && N >= 256 && K >= 256) {
+        ood_gemm_f32_dual_i8_stream(pool, OOD_GEMM_NO_TRANS, OOD_GEMM_NO_TRANS,
+                                    M, N, K, 1.0f, A, lda, B, ldb, 0.0f, C, ldc, 0);
+        return;
     }
 #endif
     ood_gemm_f32(pool, OOD_GEMM_NO_TRANS, OOD_GEMM_NO_TRANS, M, N, K,
