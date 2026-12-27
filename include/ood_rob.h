@@ -1989,7 +1989,7 @@ static void ood_disj_persistent_worker(uint32_t wid, uint32_t num_slots, void *v
             if (wid == 0u) {
                 uint32_t spins = 0u;
                 while (atomic_load_explicit(&dc->bar_arrived, memory_order_acquire) != (nt - 1u)) {
-                    if (++spins < 512u) ood_tom_pause_();
+                    if (++spins < 8192u) ood_tom_pause_();
                     else { sched_yield(); spins = 0u; }
                 }
                 atomic_store_explicit(&dc->bar_arrived, 0u, memory_order_relaxed);
@@ -2001,7 +2001,7 @@ static void ood_disj_persistent_worker(uint32_t wid, uint32_t num_slots, void *v
                 atomic_fetch_add_explicit(&dc->bar_arrived, 1u, memory_order_acq_rel);
                 uint32_t spins = 0u;
                 while (atomic_load_explicit(&dc->bar_sense, memory_order_acquire) != my_sense) {
-                    if (++spins < 512u) ood_tom_pause_();
+                    if (++spins < 8192u) ood_tom_pause_();
                     else { sched_yield(); spins = 0u; }
                 }
             }
@@ -2152,6 +2152,136 @@ static inline void ood_rob_execute_disjoint_addr(ood_cpu_pool_t *pool, uint64_t 
                                                  ood_rob_decode_fn decode_fn, ood_rob_op_fn op_fn,
                                                  void *user_arg, ood_rob_stats_t *out_stats) {
     ood_rob_execute_disjoint_ex(pool, NULL, total_ops, 0u, decode_fn, op_fn, user_arg, out_stats);
+}
+
+/* Ultra-Zero-Overhead Single-Owner Event Scheduler (Strided Key Array):
+ * Reads each event's uint32_t owner key directly at `key_base + seq * key_stride`
+ * (e.g. `&events[0].dst, sizeof(events[0])` or `obj_ids, sizeof(uint32_t)`),
+ * eliminating the per-event `decode_fn` indirect call, `ood_rob_uop_t` struct,
+ * heap/cache state, atomics, and barriers. */
+typedef struct {
+    ood_rob_t     *rob;
+    uint64_t       total_ops;
+    const uint8_t *key_base;
+    size_t         key_stride;
+    ood_rob_op_fn  op_fn;
+    void          *user_arg;
+    uint32_t       nt;
+    uint32_t       nt_mask;
+    uint32_t       block_shift;
+} ood_disj_keys_ctx_t;
+
+static void ood_disj_keys_worker(uint32_t wid, uint32_t num_slots, void *vctx) {
+    (void)num_slots;
+    const ood_disj_keys_ctx_t *dc = (const ood_disj_keys_ctx_t *)vctx;
+    ood_rob_ctx_t dctx = {
+        .rob = dc->rob, .wbuf = NULL, .pkt = NULL,
+        .epoch_base = 0, .prod_ver = 0, .gen = 0,
+        .tom_ctx = NULL, .tom_seq = 0,
+        .tom_stk = NULL, .tom_top = NULL, .tom_wid = wid, .tom_depth = 0
+    };
+    const uint8_t *kb       = dc->key_base;
+    const size_t   stride   = dc->key_stride;
+    const uint64_t total    = dc->total_ops;
+    const uint32_t nt       = dc->nt;
+    const uint32_t nt_mask  = dc->nt_mask;
+    const uint32_t bshift   = dc->block_shift;
+    const ood_rob_op_fn op  = dc->op_fn;
+    void *const uarg        = dc->user_arg;
+
+    uint64_t my_ops[OOD_DISJ_CHUNK_SIZE + 1u];
+    if (nt_mask != 0u) {
+        for (uint64_t c0 = 0; c0 < total; c0 += OOD_DISJ_CHUNK_SIZE) {
+            uint64_t c1 = c0 + OOD_DISJ_CHUNK_SIZE;
+            if (c1 > total) c1 = total;
+            uint32_t n_my = 0u;
+            const uint8_t *p = kb + c0 * stride;
+            for (uint64_t seq = c0; seq < c1; seq++, p += stride) {
+                uint32_t oid;
+                memcpy(&oid, p, sizeof(uint32_t));
+                my_ops[n_my] = seq;
+                n_my += (uint32_t)(((oid >> bshift) & nt_mask) == wid);
+            }
+            for (uint32_t i = 0u; i < n_my; i++) {
+                op(my_ops[i], &dctx, uarg);
+            }
+        }
+    } else {
+        for (uint64_t c0 = 0; c0 < total; c0 += OOD_DISJ_CHUNK_SIZE) {
+            uint64_t c1 = c0 + OOD_DISJ_CHUNK_SIZE;
+            if (c1 > total) c1 = total;
+            uint32_t n_my = 0u;
+            const uint8_t *p = kb + c0 * stride;
+            for (uint64_t seq = c0; seq < c1; seq++, p += stride) {
+                uint32_t oid;
+                memcpy(&oid, p, sizeof(uint32_t));
+                my_ops[n_my] = seq;
+                n_my += (uint32_t)(((oid >> bshift) % nt) == wid);
+            }
+            for (uint32_t i = 0u; i < n_my; i++) {
+                op(my_ops[i], &dctx, uarg);
+            }
+        }
+    }
+}
+
+static inline void ood_rob_execute_disjoint_keys(ood_cpu_pool_t *pool, ood_rob_t *rob,
+                                                 uint64_t total_ops,
+                                                 const void *key_base, size_t key_stride,
+                                                 ood_rob_op_fn op_fn, void *user_arg,
+                                                 ood_rob_stats_t *out_stats) {
+    if (total_ops == 0u || !op_fn) return;
+    ood_rob_ctx_t dctx = {
+        .rob = rob, .wbuf = NULL, .pkt = NULL,
+        .epoch_base = 0, .prod_ver = 0, .gen = 0,
+        .tom_ctx = NULL, .tom_seq = 0,
+        .tom_stk = NULL, .tom_top = NULL, .tom_wid = 0, .tom_depth = 0
+    };
+    uint32_t nt = pool ? ood_cpu_num_threads(pool) : 1u;
+    if (nt <= 1u || !key_base || key_stride < sizeof(uint32_t) || total_ops < 16u) {
+        for (uint64_t seq = 0; seq < total_ops; seq++) op_fn(seq, &dctx, user_arg);
+        if (out_stats) {
+            out_stats->total_ops          = total_ops;
+            out_stats->committed_spec     = total_ops;
+            out_stats->squashes           = 0;
+            out_stats->squash_rate        = 0.0;
+            out_stats->bypassed_to_direct = 1;
+        }
+        return;
+    }
+
+    uint32_t shift = 0u;
+    if (rob && rob->num_objects > nt) {
+        uint32_t target = rob->num_objects / (nt * 4u);
+        if (target > 64u) target = 64u;
+        while ((1u << (shift + 1u)) <= target && shift < 6u) shift++;
+        uint32_t cl_objs = (rob->obj_stride > 0u && rob->obj_stride < 64u)
+                               ? (uint32_t)((64u + rob->obj_stride - 1u) / rob->obj_stride) : 1u;
+        while ((1u << shift) < cl_objs && (rob->num_objects >> (shift + 1u)) >= nt && shift < 6u) {
+            shift++;
+        }
+    }
+
+    ood_disj_keys_ctx_t dc = {
+        .rob         = rob,
+        .total_ops   = total_ops,
+        .key_base    = (const uint8_t *)key_base,
+        .key_stride  = key_stride,
+        .op_fn       = op_fn,
+        .user_arg    = user_arg,
+        .nt          = nt,
+        .nt_mask     = ((nt & (nt - 1u)) == 0u) ? (nt - 1u) : 0u,
+        .block_shift = shift
+    };
+    ood_cpu_launch_persistent(pool, ood_disj_keys_worker, &dc);
+
+    if (out_stats) {
+        out_stats->total_ops          = total_ops;
+        out_stats->committed_spec     = total_ops;
+        out_stats->squashes           = 0;
+        out_stats->squash_rate        = 0.0;
+        out_stats->bypassed_to_direct = 0;
+    }
 }
 
 #ifdef __cplusplus

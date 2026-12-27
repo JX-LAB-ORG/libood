@@ -247,16 +247,43 @@ static int run_snn_case(const char *label, ood_cpu_pool_t *pool,
 
     bool tom_ok  = (memcmp(ref_n, tom_n,  num_neurons * sizeof(snn_neuron_t)) == 0);
     bool disj_ok = (memcmp(ref_n, disj_n, num_neurons * sizeof(snn_neuron_t)) == 0);
+    bool keys_ok = true;
+    double keys_ms = 0.0;
+
+    if (!two_obj) {
+        snn_neuron_t *keys_n = (snn_neuron_t *)calloc(num_neurons, sizeof(snn_neuron_t));
+        ood_rob_t rob_k;
+        ood_rob_init(&rob_k, keys_n, sizeof(snn_neuron_t), num_neurons);
+        t0 = now_ms();
+        for (int r = 0; r < repeats; r++) {
+            memset(keys_n, 0, num_neurons * sizeof(snn_neuron_t));
+            snn_args_t args = { keys_n, events, extra_iters };
+            ood_rob_execute_disjoint_keys(pool, &rob_k, num_events, &events[0].dst, sizeof(snn_event_t), op, &args, NULL);
+        }
+        keys_ms = (now_ms() - t0) / repeats;
+        ood_rob_destroy(&rob_k);
+        keys_ok = (memcmp(ref_n, keys_n, num_neurons * sizeof(snn_neuron_t)) == 0);
+        free(keys_n);
+    }
 
     double ns_per_op_seq  = (seq_ms  * 1e6) / (double)num_events;
-    double ns_per_op_disj = (disj_ms * 1e6) / (double)num_events;
-    printf("%-38s | Seq: %6.2f ms (%5.1f ns) | Tom: %6.2f ms (%4.2fx) %s | Disj: %6.2f ms (%4.2fx, %5.1f ns/op) %s\n",
-           label, seq_ms, ns_per_op_seq,
-           tom_ms, seq_ms / tom_ms, tom_ok ? "OK" : "FAIL",
-           disj_ms, seq_ms / disj_ms, ns_per_op_disj, disj_ok ? "[BIT-EXACT]" : "[MISMATCH]");
+    if (!two_obj) {
+        printf("%-34s | Seq:%6.2fms (%5.1fns) | Tom:%6.2fms (%4.2fx) | Disj:%6.2fms (%4.2fx) | Keys:%6.2fms (%4.2fx, %4.1fns) %s\n",
+               label, seq_ms, ns_per_op_seq,
+               tom_ms, seq_ms / tom_ms,
+               disj_ms, seq_ms / disj_ms,
+               keys_ms, seq_ms / keys_ms, (keys_ms * 1e6) / (double)num_events,
+               (tom_ok && disj_ok && keys_ok) ? "[BIT-EXACT]" : "[MISMATCH]");
+    } else {
+        printf("%-34s | Seq:%6.2fms (%5.1fns) | Tom:%6.2fms (%4.2fx) | Disj:%6.2fms (%4.2fx) %s\n",
+               label, seq_ms, ns_per_op_seq,
+               tom_ms, seq_ms / tom_ms,
+               disj_ms, seq_ms / disj_ms,
+               (tom_ok && disj_ok) ? "[BIT-EXACT]" : "[MISMATCH]");
+    }
 
     free(ref_n); free(tom_n); free(disj_n);
-    return (tom_ok && disj_ok) ? 0 : 1;
+    return (tom_ok && disj_ok && keys_ok) ? 0 : 1;
 }
 
 int main(void) {
