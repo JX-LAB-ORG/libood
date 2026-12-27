@@ -2154,21 +2154,28 @@ static inline void ood_rob_execute_disjoint_addr(ood_cpu_pool_t *pool, uint64_t 
     ood_rob_execute_disjoint_ex(pool, NULL, total_ops, 0u, decode_fn, op_fn, user_arg, out_stats);
 }
 
-/* Ultra-Zero-Overhead Single-Owner Event Scheduler (Strided Key Array):
- * Reads each event's uint32_t owner key directly at `key_base + seq * key_stride`
- * (e.g. `&events[0].dst, sizeof(events[0])` or `obj_ids, sizeof(uint32_t)`),
- * eliminating the per-event `decode_fn` indirect call, `ood_rob_uop_t` struct,
- * heap/cache state, atomics, and barriers. */
+/* Ultra-Zero-Overhead Single-Owner Event Scheduler (Strided Key Array)
+ * + Big-Cache K=8 MLP Prefetch (>L1d) + In-Core Ready-Wave Super-SIMD (`wave_fn`):
+ *   - Reads each event's uint32_t owner key directly at `key_base + seq * key_stride`
+ *     (zero `decode_fn` callback, zero `ood_rob_uop_t`, zero atomics, zero barriers).
+ *   - Scalar mode (`op_fn`): when working set > 32KB L1d, issues K=8 lookahead
+ *     prefetches on `rob->objects` to hide L2/L3/DRAM miss latency.
+ *   - Super-SIMD Wave mode (`wave_fn`): greedily packs up to 8 consecutive
+ *     mutually-distinct-oid owned events into one conflict-free vector wave AND
+ *     prefetches the next 8-wide wave in parallel (8-deep DRAM MLP + AVX2/AVX-512!). */
 typedef struct {
-    ood_rob_t     *rob;
-    uint64_t       total_ops;
-    const uint8_t *key_base;
-    size_t         key_stride;
-    ood_rob_op_fn  op_fn;
-    void          *user_arg;
-    uint32_t       nt;
-    uint32_t       nt_mask;
-    uint32_t       block_shift;
+    ood_rob_t      *rob;
+    uint64_t        total_ops;
+    const uint8_t  *key_base;
+    size_t          key_stride;
+    ood_rob_op_fn   op_fn;
+    ood_rob_wave_fn wave_fn;
+    void           *user_arg;
+    uint32_t        nt;
+    uint32_t        nt_mask;
+    uint32_t        block_shift;
+    uint8_t         do_prefetch;
+    uint8_t         pf_locality; /* 3 = T0 (L1/L2), 0 = NTA (>L3 streaming) */
 } ood_disj_keys_ctx_t;
 
 static void ood_disj_keys_worker(uint32_t wid, uint32_t num_slots, void *vctx) {
@@ -2180,44 +2187,111 @@ static void ood_disj_keys_worker(uint32_t wid, uint32_t num_slots, void *vctx) {
         .tom_ctx = NULL, .tom_seq = 0,
         .tom_stk = NULL, .tom_top = NULL, .tom_wid = wid, .tom_depth = 0
     };
-    const uint8_t *kb       = dc->key_base;
-    const size_t   stride   = dc->key_stride;
-    const uint64_t total    = dc->total_ops;
-    const uint32_t nt       = dc->nt;
-    const uint32_t nt_mask  = dc->nt_mask;
-    const uint32_t bshift   = dc->block_shift;
-    const ood_rob_op_fn op  = dc->op_fn;
-    void *const uarg        = dc->user_arg;
+    const uint8_t *kb          = dc->key_base;
+    const size_t   stride      = dc->key_stride;
+    const uint64_t total       = dc->total_ops;
+    const uint32_t nt          = dc->nt;
+    const uint32_t nt_mask     = dc->nt_mask;
+    const uint32_t bshift      = dc->block_shift;
+    const ood_rob_op_fn op     = dc->op_fn;
+    const ood_rob_wave_fn wfn  = dc->wave_fn;
+    void *const uarg           = dc->user_arg;
+    const uint8_t do_pf        = dc->do_prefetch;
+    const uint8_t pf_loc       = dc->pf_locality;
+    const uint8_t *objs        = dc->rob ? (const uint8_t *)dc->rob->objects : NULL;
+    const size_t   obj_stride  = dc->rob ? dc->rob->obj_stride : 0u;
+    const uint32_t num_objs    = dc->rob ? dc->rob->num_objects : 0u;
 
     uint64_t my_ops[OOD_DISJ_CHUNK_SIZE + 1u];
-    if (nt_mask != 0u) {
-        for (uint64_t c0 = 0; c0 < total; c0 += OOD_DISJ_CHUNK_SIZE) {
-            uint64_t c1 = c0 + OOD_DISJ_CHUNK_SIZE;
-            if (c1 > total) c1 = total;
-            uint32_t n_my = 0u;
-            const uint8_t *p = kb + c0 * stride;
+    uint32_t my_oids[OOD_DISJ_CHUNK_SIZE + 1u];
+
+    for (uint64_t c0 = 0; c0 < total; c0 += OOD_DISJ_CHUNK_SIZE) {
+        uint64_t c1 = c0 + OOD_DISJ_CHUNK_SIZE;
+        if (c1 > total) c1 = total;
+        uint32_t n_my = 0u;
+        const uint8_t *p = kb + c0 * stride;
+
+        if (nt_mask != 0u) {
             for (uint64_t seq = c0; seq < c1; seq++, p += stride) {
                 uint32_t oid;
                 memcpy(&oid, p, sizeof(uint32_t));
-                my_ops[n_my] = seq;
+                my_ops[n_my]  = seq;
+                my_oids[n_my] = oid;
                 n_my += (uint32_t)(((oid >> bshift) & nt_mask) == wid);
             }
-            for (uint32_t i = 0u; i < n_my; i++) {
-                op(my_ops[i], &dctx, uarg);
-            }
-        }
-    } else {
-        for (uint64_t c0 = 0; c0 < total; c0 += OOD_DISJ_CHUNK_SIZE) {
-            uint64_t c1 = c0 + OOD_DISJ_CHUNK_SIZE;
-            if (c1 > total) c1 = total;
-            uint32_t n_my = 0u;
-            const uint8_t *p = kb + c0 * stride;
+        } else {
             for (uint64_t seq = c0; seq < c1; seq++, p += stride) {
                 uint32_t oid;
                 memcpy(&oid, p, sizeof(uint32_t));
-                my_ops[n_my] = seq;
+                my_ops[n_my]  = seq;
+                my_oids[n_my] = oid;
                 n_my += (uint32_t)(((oid >> bshift) % nt) == wid);
             }
+        }
+
+        if (wfn) {
+            /* In-Core Ready-Wave Super-SIMD + Big-Cache 8-Deep MLP Prefetch */
+            if (do_pf && objs) {
+                uint32_t init_pf = (n_my < OOD_TOM_WAVE_MAX) ? n_my : OOD_TOM_WAVE_MAX;
+                for (uint32_t k = 0u; k < init_pf; k++) {
+                    uint32_t id = my_oids[k];
+                    if (id < num_objs) {
+                        if (pf_loc) __builtin_prefetch(objs + (size_t)id * obj_stride, 1, 3);
+                        else        __builtin_prefetch(objs + (size_t)id * obj_stride, 1, 0);
+                    }
+                }
+            }
+            uint32_t i = 0u;
+            while (i < n_my) {
+                uint64_t wseqs[OOD_TOM_WAVE_MAX];
+                uint32_t woids[OOD_TOM_WAVE_MAX];
+                uint32_t wn = 0u;
+                while (i < n_my && wn < OOD_TOM_WAVE_MAX) {
+                    uint32_t oid = my_oids[i];
+                    bool clash = false;
+                    for (uint32_t k = 0u; k < wn; k++) {
+                        if (woids[k] == oid) { clash = true; break; }
+                    }
+                    if (clash) break;
+                    wseqs[wn] = my_ops[i];
+                    woids[wn] = oid;
+                    wn++;
+                    i++;
+                }
+                if (do_pf && objs) {
+                    uint32_t pf_end = i + OOD_TOM_WAVE_MAX;
+                    if (pf_end > n_my) pf_end = n_my;
+                    for (uint32_t k = i; k < pf_end; k++) {
+                        uint32_t id = my_oids[k];
+                        if (id < num_objs) {
+                            if (pf_loc) __builtin_prefetch(objs + (size_t)id * obj_stride, 1, 3);
+                            else        __builtin_prefetch(objs + (size_t)id * obj_stride, 1, 0);
+                        }
+                    }
+                }
+                wfn(wseqs, wn, &dctx, uarg);
+            }
+        } else if (do_pf && objs) {
+            /* Scalar + Big-Cache K=8 Lookahead Prefetch */
+            uint32_t init_pf = (n_my < 8u) ? n_my : 8u;
+            for (uint32_t k = 0u; k < init_pf; k++) {
+                uint32_t id = my_oids[k];
+                if (id < num_objs) {
+                    if (pf_loc) __builtin_prefetch(objs + (size_t)id * obj_stride, 1, 3);
+                    else        __builtin_prefetch(objs + (size_t)id * obj_stride, 1, 0);
+                }
+            }
+            for (uint32_t i = 0u; i < n_my; i++) {
+                if (i + 8u < n_my) {
+                    uint32_t id = my_oids[i + 8u];
+                    if (id < num_objs) {
+                        if (pf_loc) __builtin_prefetch(objs + (size_t)id * obj_stride, 1, 3);
+                        else        __builtin_prefetch(objs + (size_t)id * obj_stride, 1, 0);
+                    }
+                }
+                op(my_ops[i], &dctx, uarg);
+            }
+        } else {
             for (uint32_t i = 0u; i < n_my; i++) {
                 op(my_ops[i], &dctx, uarg);
             }
@@ -2225,12 +2299,12 @@ static void ood_disj_keys_worker(uint32_t wid, uint32_t num_slots, void *vctx) {
     }
 }
 
-static inline void ood_rob_execute_disjoint_keys(ood_cpu_pool_t *pool, ood_rob_t *rob,
-                                                 uint64_t total_ops,
-                                                 const void *key_base, size_t key_stride,
-                                                 ood_rob_op_fn op_fn, void *user_arg,
-                                                 ood_rob_stats_t *out_stats) {
-    if (total_ops == 0u || !op_fn) return;
+static inline void ood_disj_keys_run_(ood_cpu_pool_t *pool, ood_rob_t *rob,
+                                      uint64_t total_ops,
+                                      const void *key_base, size_t key_stride,
+                                      ood_rob_op_fn op_fn, ood_rob_wave_fn wave_fn,
+                                      void *user_arg, ood_rob_stats_t *out_stats) {
+    if (total_ops == 0u || (!op_fn && !wave_fn)) return;
     ood_rob_ctx_t dctx = {
         .rob = rob, .wbuf = NULL, .pkt = NULL,
         .epoch_base = 0, .prod_ver = 0, .gen = 0,
@@ -2239,7 +2313,11 @@ static inline void ood_rob_execute_disjoint_keys(ood_cpu_pool_t *pool, ood_rob_t
     };
     uint32_t nt = pool ? ood_cpu_num_threads(pool) : 1u;
     if (nt <= 1u || !key_base || key_stride < sizeof(uint32_t) || total_ops < 16u) {
-        for (uint64_t seq = 0; seq < total_ops; seq++) op_fn(seq, &dctx, user_arg);
+        if (wave_fn) {
+            for (uint64_t seq = 0; seq < total_ops; seq++) wave_fn(&seq, 1u, &dctx, user_arg);
+        } else {
+            for (uint64_t seq = 0; seq < total_ops; seq++) op_fn(seq, &dctx, user_arg);
+        }
         if (out_stats) {
             out_stats->total_ops          = total_ops;
             out_stats->committed_spec     = total_ops;
@@ -2251,7 +2329,9 @@ static inline void ood_rob_execute_disjoint_keys(ood_cpu_pool_t *pool, ood_rob_t
     }
 
     uint32_t shift = 0u;
+    size_t ws_bytes = 0u;
     if (rob && rob->num_objects > nt) {
+        ws_bytes = (size_t)rob->num_objects * rob->obj_stride;
         uint32_t target = rob->num_objects / (nt * 4u);
         if (target > 64u) target = 64u;
         while ((1u << (shift + 1u)) <= target && shift < 6u) shift++;
@@ -2262,16 +2342,24 @@ static inline void ood_rob_execute_disjoint_keys(ood_cpu_pool_t *pool, ood_rob_t
         }
     }
 
+    /* Enable Big-Cache K=8 MLP prefetch when working set exceeds 32KB L1d;
+     * use T0 (L1/L2) up to 16MB and NTA (>L3 streaming) beyond 32MB. */
+    uint8_t do_pf  = (ws_bytes > 32768u) ? 1u : 0u;
+    uint8_t pf_loc = (ws_bytes <= (32u * 1024u * 1024u)) ? 3u : 0u;
+
     ood_disj_keys_ctx_t dc = {
         .rob         = rob,
         .total_ops   = total_ops,
         .key_base    = (const uint8_t *)key_base,
         .key_stride  = key_stride,
         .op_fn       = op_fn,
+        .wave_fn     = wave_fn,
         .user_arg    = user_arg,
         .nt          = nt,
         .nt_mask     = ((nt & (nt - 1u)) == 0u) ? (nt - 1u) : 0u,
-        .block_shift = shift
+        .block_shift = shift,
+        .do_prefetch = do_pf,
+        .pf_locality = pf_loc
     };
     ood_cpu_launch_persistent(pool, ood_disj_keys_worker, &dc);
 
@@ -2282,6 +2370,25 @@ static inline void ood_rob_execute_disjoint_keys(ood_cpu_pool_t *pool, ood_rob_t
         out_stats->squash_rate        = 0.0;
         out_stats->bypassed_to_direct = 0;
     }
+}
+
+static inline void ood_rob_execute_disjoint_keys(ood_cpu_pool_t *pool, ood_rob_t *rob,
+                                                 uint64_t total_ops,
+                                                 const void *key_base, size_t key_stride,
+                                                 ood_rob_op_fn op_fn, void *user_arg,
+                                                 ood_rob_stats_t *out_stats) {
+    ood_disj_keys_run_(pool, rob, total_ops, key_base, key_stride, op_fn, NULL, user_arg, out_stats);
+}
+
+/* Grand Unified Disjoint + Big-Cache K=8 MLP Prefetch + In-Core Ready-Wave Super-SIMD:
+ * Combines zero-collision owner partitioning across cores, 8-deep DRAM MLP prefetching,
+ * and conflict-free 1..8-wide AVX2/AVX-512 wave dispatch per core! */
+static inline void ood_rob_execute_disjoint_keys_wave(ood_cpu_pool_t *pool, ood_rob_t *rob,
+                                                      uint64_t total_ops,
+                                                      const void *key_base, size_t key_stride,
+                                                      ood_rob_wave_fn wave_fn, void *user_arg,
+                                                      ood_rob_stats_t *out_stats) {
+    ood_disj_keys_run_(pool, rob, total_ops, key_base, key_stride, NULL, wave_fn, user_arg, out_stats);
 }
 
 #ifdef __cplusplus

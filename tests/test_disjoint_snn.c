@@ -108,6 +108,57 @@ __attribute__((noinline)) static void snn_op_1obj(uint64_t seq, ood_rob_ctx_t *c
     n->hash_acc = (n->hash_acc * 16777619u) ^ (uint32_t)(seq + 1u) ^ n->spikes;
 }
 
+
+/* 8-lane SIMD Wave version of snn_op_1obj (all count lanes guaranteed mutually distinct dst!) */
+static void snn_wave_1obj(const uint64_t *seqs, uint32_t count, ood_rob_ctx_t *ctx, void *varg) {
+    (void)ctx;
+    snn_args_t *a = (snn_args_t *)varg;
+    const uint32_t extra = a->extra_iters;
+    if (count == 8u) {
+        snn_neuron_t *ns[8];
+        const snn_event_t *evs[8];
+        _Alignas(32) float vv[8];
+        _Alignas(32) float uu[8];
+        for (uint32_t l = 0u; l < 8u; l++) {
+            const snn_event_t *ev = &a->events[seqs[l]];
+            snn_neuron_t *n = &a->neurons[ev->dst];
+            evs[l] = ev;
+            ns[l]  = n;
+            uint32_t dt = (ev->t > n->last_t) ? (ev->t - n->last_t) : 0u;
+            float decay = 1.0f / (1.0f + 0.05f * (float)dt);
+            vv[l] = n->v * decay + ev->weight;
+            uu[l] = n->u * decay;
+        }
+        for (uint32_t k = 0u; k < extra; k++) {
+            for (uint32_t l = 0u; l < 8u; l++) {
+                float v = vv[l] * 0.9991f + 0.0017f * uu[l] + 0.0003f;
+                float u = uu[l] * 0.9983f + 0.0009f * v;
+                vv[l] = v;
+                uu[l] = u;
+            }
+        }
+        for (uint32_t l = 0u; l < 8u; l++) {
+            snn_neuron_t *n = ns[l];
+            const snn_event_t *ev = evs[l];
+            float v = vv[l], u = uu[l];
+            if (ev->t >= n->ref_until && v >= 1.0f) {
+                n->spikes++;
+                v = -0.25f;
+                u += 0.15f;
+                n->ref_until = ev->t + 3u;
+            }
+            n->v = v;
+            n->u = u;
+            n->last_t = ev->t;
+            n->hash_acc = (n->hash_acc * 16777619u) ^ (uint32_t)(seqs[l] + 1u) ^ n->spikes;
+        }
+    } else {
+        for (uint32_t l = 0u; l < count; l++) {
+            snn_op_1obj(seqs[l], ctx, varg);
+        }
+    }
+}
+
 /* Recurrent 2-object STDP/feedback event (reads & writes BOTH src and dst!) */
 static void snn_decode_2obj(uint64_t seq, ood_rob_uop_t *uop, void *varg) {
     const snn_args_t *a = (const snn_args_t *)varg;
@@ -263,17 +314,36 @@ static int run_snn_case(const char *label, ood_cpu_pool_t *pool,
         keys_ms = (now_ms() - t0) / repeats;
         ood_rob_destroy(&rob_k);
         keys_ok = (memcmp(ref_n, keys_n, num_neurons * sizeof(snn_neuron_t)) == 0);
+
+        /* Grand Unified: Disjoint Keys + Big-Cache K=8 MLP + 8-Wide Super-SIMD Wave */
+        ood_rob_t rob_w;
+        ood_rob_init(&rob_w, keys_n, sizeof(snn_neuron_t), num_neurons);
+        t0 = now_ms();
+        for (int r = 0; r < repeats; r++) {
+            memset(keys_n, 0, num_neurons * sizeof(snn_neuron_t));
+            snn_args_t args = { keys_n, events, extra_iters };
+            ood_rob_execute_disjoint_keys_wave(pool, &rob_w, num_events, &events[0].dst, sizeof(snn_event_t), snn_wave_1obj, &args, NULL);
+        }
+        double wave_ms = (now_ms() - t0) / repeats;
+        ood_rob_destroy(&rob_w);
+        bool wave_ok = (memcmp(ref_n, keys_n, num_neurons * sizeof(snn_neuron_t)) == 0);
+        keys_ok = keys_ok && wave_ok;
         free(keys_n);
+
+        double ns_per_op_seq = (seq_ms * 1e6) / (double)num_events;
+        printf("%-32s | Seq:%6.2fms (%5.1fns) | Tom:%6.2fms (%4.2fx) | Keys:%6.2fms (%4.2fx) | Keys+Wave:%5.2fms (%5.2fx, %4.1fns) %s\n",
+               label, seq_ms, ns_per_op_seq,
+               tom_ms, seq_ms / tom_ms,
+               keys_ms, seq_ms / keys_ms,
+               wave_ms, seq_ms / wave_ms, (wave_ms * 1e6) / (double)num_events,
+               (tom_ok && disj_ok && keys_ok) ? "[BIT-EXACT]" : "[MISMATCH]");
+        free(ref_n); free(tom_n); free(disj_n);
+        return (tom_ok && disj_ok && keys_ok) ? 0 : 1;
     }
 
     double ns_per_op_seq  = (seq_ms  * 1e6) / (double)num_events;
-    if (!two_obj) {
-        printf("%-34s | Seq:%6.2fms (%5.1fns) | Tom:%6.2fms (%4.2fx) | Disj:%6.2fms (%4.2fx) | Keys:%6.2fms (%4.2fx, %4.1fns) %s\n",
-               label, seq_ms, ns_per_op_seq,
-               tom_ms, seq_ms / tom_ms,
-               disj_ms, seq_ms / disj_ms,
-               keys_ms, seq_ms / keys_ms, (keys_ms * 1e6) / (double)num_events,
-               (tom_ok && disj_ok && keys_ok) ? "[BIT-EXACT]" : "[MISMATCH]");
+    if (0) {
+        (void)disj_ms; (void)keys_ms;
     } else {
         printf("%-34s | Seq:%6.2fms (%5.1fns) | Tom:%6.2fms (%4.2fx) | Disj:%6.2fms (%4.2fx) %s\n",
                label, seq_ms, ns_per_op_seq,
@@ -371,6 +441,53 @@ int main(void) {
         ood_cpu_pool_t *p4 = ood_cpu_create(&cfg4);
         fail |= run_snn_case("7. 4T Oversub 2-Obj Recurrent", p4, N, 100000u, ev2, 20u, true, 2);
         ood_cpu_destroy(p4);
+    }
+
+    
+    /* Test 8: 64 MB (>L3) Giant 2,097,152-Neuron SNN (Big-Cache MLP + Disjoint + Super-SIMD Wave!) */
+    {
+        const uint32_t BIG_N = 2097152u; /* 2M * 32B = 64 MB (> L3 cache!) */
+        const uint64_t BIG_E = 500000u;
+        snn_neuron_t *ref_b = (snn_neuron_t *)calloc(BIG_N, sizeof(snn_neuron_t));
+        snn_neuron_t *run_b = (snn_neuron_t *)calloc(BIG_N, sizeof(snn_neuron_t));
+        snn_event_t  *bev   = (snn_event_t  *)malloc(BIG_E * sizeof(snn_event_t));
+        if (ref_b && run_b && bev) {
+            uint32_t brng = 0xCAFEBABEu;
+            for (uint64_t i = 0; i < BIG_E; i++) {
+                bev[i].dst    = xorshift32(&brng) & (BIG_N - 1u);
+                bev[i].src    = UINT32_MAX;
+                bev[i].weight = 0.05f + 0.25f * ((float)(xorshift32(&brng) & 1023u) / 1024.0f);
+                bev[i].t      = (uint32_t)(i >> 6);
+            }
+            snn_args_t ra = { ref_b, bev, 20u };
+            double t0 = now_ms();
+            for (uint64_t i = 0; i < BIG_E; i++) snn_op_1obj(i, NULL, &ra);
+            double seq_ms = now_ms() - t0;
+
+            ood_rob_t rob_b;
+            ood_rob_init(&rob_b, run_b, sizeof(snn_neuron_t), BIG_N);
+            snn_args_t ka = { run_b, bev, 20u };
+            t0 = now_ms();
+            ood_rob_execute_disjoint_keys(pool, &rob_b, BIG_E, &bev[0].dst, sizeof(snn_event_t), snn_op_1obj, &ka, NULL);
+            double keys_ms = now_ms() - t0;
+            bool k_ok = (memcmp(ref_b, run_b, (size_t)BIG_N * sizeof(snn_neuron_t)) == 0);
+
+            memset(run_b, 0, (size_t)BIG_N * sizeof(snn_neuron_t));
+            t0 = now_ms();
+            ood_rob_execute_disjoint_keys_wave(pool, &rob_b, BIG_E, &bev[0].dst, sizeof(snn_event_t), snn_wave_1obj, &ka, NULL);
+            double wave_ms = now_ms() - t0;
+            bool w_ok = (memcmp(ref_b, run_b, (size_t)BIG_N * sizeof(snn_neuron_t)) == 0);
+            ood_rob_destroy(&rob_b);
+
+            printf("%-32s | Seq:%6.2fms (%5.1fns) | Keys+PF:%5.2fms (%4.2fx) | Keys+PF+Wave:%5.2fms (%5.2fx, %4.1fns) %s\n",
+                   "8. 64MB (>L3) 2M-Neuron SNN",
+                   seq_ms, (seq_ms * 1e6) / (double)BIG_E,
+                   keys_ms, seq_ms / keys_ms,
+                   wave_ms, seq_ms / wave_ms, (wave_ms * 1e6) / (double)BIG_E,
+                   (k_ok && w_ok) ? "[BIT-EXACT]" : "[MISMATCH]");
+            if (!k_ok || !w_ok) fail = 1;
+        }
+        free(ref_b); free(run_b); free(bev);
     }
 
     free(ev1); free(ev2); free(ev50);
