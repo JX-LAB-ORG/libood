@@ -882,11 +882,14 @@ typedef struct {
     _Atomic uint32_t           lock_done;   /* bit 0 = lock, bit 1 = claimed, bits 2..30 = gen, bit 31 = DONE */
     uint32_t                   num_waiters;
     uint64_t                   waiters[OOD_TOM_MAX_OBJS]; /* full seq of dependent consumers */
-    /* Split-phase non-blocking retire token payload (written before DONE release) */
-    ood_rob_retire_fn          retire_fn;
-    void                      *retire_uarg;
-    uint8_t                    retire_payload[OOD_TOM_RETIRE_PAYLOAD_MAX];
 } ood_tom_slot_t;
+
+/* Separate cold array for split-phase Retire Token payloads (never touched unless ood_rob_retire_defer is used!) */
+typedef struct {
+    _Alignas(64) ood_rob_retire_fn fn;
+    void                          *uarg;
+    uint8_t                        payload[OOD_TOM_RETIRE_PAYLOAD_MAX];
+} ood_tom_retire_slot_t;
 
 typedef struct {
     uint64_t seqs[OOD_TOM_BUNDLE_MAX];
@@ -987,6 +990,7 @@ typedef struct {
     _Alignas(64) _Atomic uint32_t retire_token; /* Unique ROB-head Retire Token (0=free, 1=draining) */
     ood_tom_ready_q_t             ready_q;
     ood_tom_slot_t                slots[OOD_TOM_ROB_SIZE];
+    ood_tom_retire_slot_t         retire_slots[OOD_TOM_ROB_SIZE];
 } ood_tom_ctx_t;
 
 /* Unique ROB-Head Retire Token drainer:
@@ -995,6 +999,15 @@ typedef struct {
  * in strict program order, executing any deferred retire_fn (syscalls / stateful calls)
  * in L1-hot single-core order before advancing retire_head. */
 static inline bool ood_tom_try_drain_retire(ood_tom_ctx_t *tc) {
+    /* Fast lock-free pre-check: avoid touching retire_token if head isn't DONE yet */
+    uint64_t h0 = atomic_load_explicit(&tc->retire_head, memory_order_acquire);
+    uint64_t lim0 = atomic_load_explicit(&tc->issued_tail, memory_order_acquire);
+    if (h0 >= lim0) return false;
+    uint32_t hld0 = atomic_load_explicit(&tc->slots[h0 & OOD_TOM_ROB_MASK].lock_done, memory_order_acquire);
+    if ((hld0 & OOD_TOM_DONE_BIT) == 0u || (hld0 & OOD_TOM_GEN_MASK) != ood_tom_seq_gen_(h0)) {
+        return false;
+    }
+
     if (atomic_load_explicit(&tc->retire_token, memory_order_relaxed) != 0u) return false;
     uint32_t expected = 0u;
     if (!atomic_compare_exchange_strong_explicit(
@@ -1004,21 +1017,24 @@ static inline bool ood_tom_try_drain_retire(ood_tom_ctx_t *tc) {
     }
 
     bool retired_any = false;
+    bool has_defer = (atomic_load_explicit(&tc->has_retire_defer, memory_order_relaxed) != 0u);
     for (;;) {
         uint64_t h = atomic_load_explicit(&tc->retire_head, memory_order_acquire);
         uint64_t limit = atomic_load_explicit(&tc->issued_tail, memory_order_acquire);
         while (h < limit) {
             uint32_t hs = (uint32_t)(h & OOD_TOM_ROB_MASK);
             uint32_t hgen = ood_tom_seq_gen_(h);
-            ood_tom_slot_t *hsl = &tc->slots[hs];
-            uint32_t hld = atomic_load_explicit(&hsl->lock_done, memory_order_acquire);
+            uint32_t hld = atomic_load_explicit(&tc->slots[hs].lock_done, memory_order_acquire);
             if ((hld & OOD_TOM_DONE_BIT) == 0u || (hld & OOD_TOM_GEN_MASK) != hgen) {
                 break;
             }
-            if (hsl->retire_fn != NULL) {
-                ood_rob_retire_fn rfn = hsl->retire_fn;
-                hsl->retire_fn = NULL;
-                rfn(h, hsl->retire_payload, hsl->retire_uarg);
+            if (has_defer) {
+                ood_tom_retire_slot_t *rsl = &tc->retire_slots[hs];
+                if (rsl->fn != NULL) {
+                    ood_rob_retire_fn rfn = rsl->fn;
+                    rsl->fn = NULL;
+                    rfn(h, rsl->payload, rsl->uarg);
+                }
             }
             atomic_store_explicit(&tc->retire_head, h + 1u, memory_order_release);
             h++;
@@ -1054,20 +1070,22 @@ static inline void ood_tom_exec_and_wake(ood_tom_ctx_t *tc, uint64_t op_seq,
     uint32_t want_gen = ood_tom_seq_gen_(op_seq);
     ood_tom_slot_t *sl = &tc->slots[slot_idx];
 
-    /* Generation-tagged atomic claim: zero ABA, zero retire_head cacheline traffic! */
-    uint32_t cur = atomic_load_explicit(&sl->lock_done, memory_order_acquire);
-    for (;;) {
-        if ((cur & OOD_TOM_GEN_MASK) != want_gen) return;
-        if (cur & (OOD_TOM_CLAIMED_BIT | OOD_TOM_DONE_BIT)) return;
-        if (cur & OOD_TOM_LOCK_BIT) {
-            ood_tom_pause_();
-            cur = atomic_load_explicit(&sl->lock_done, memory_order_acquire);
-            continue;
-        }
-        if (atomic_compare_exchange_weak_explicit(
-                &sl->lock_done, &cur, cur | OOD_TOM_CLAIMED_BIT,
-                memory_order_acq_rel, memory_order_acquire)) {
-            break;
+    /* Generation-tagged atomic claim (race-free even on op 0 if ood_rob_retire_barrier is used) */
+    {
+        uint32_t cur = atomic_load_explicit(&sl->lock_done, memory_order_acquire);
+        for (;;) {
+            if ((cur & OOD_TOM_GEN_MASK) != want_gen) return;
+            if (cur & (OOD_TOM_CLAIMED_BIT | OOD_TOM_DONE_BIT)) return;
+            if (cur & OOD_TOM_LOCK_BIT) {
+                ood_tom_pause_();
+                cur = atomic_load_explicit(&sl->lock_done, memory_order_acquire);
+                continue;
+            }
+            if (atomic_compare_exchange_weak_explicit(
+                    &sl->lock_done, &cur, cur | OOD_TOM_CLAIMED_BIT,
+                    memory_order_acq_rel, memory_order_acquire)) {
+                break;
+            }
         }
     }
 
@@ -1077,7 +1095,7 @@ static inline void ood_tom_exec_and_wake(ood_tom_ctx_t *tc, uint64_t op_seq,
     dctx->tom_seq = prev_seq;
 
     /* Acquire 1-bit slot lock, snapshot waiters, then atomically release + mark DONE */
-    cur = atomic_load_explicit(&sl->lock_done, memory_order_relaxed);
+    uint32_t cur = atomic_load_explicit(&sl->lock_done, memory_order_relaxed);
     for (;;) {
         if (cur & OOD_TOM_LOCK_BIT) {
             ood_tom_pause_();
@@ -1139,12 +1157,12 @@ static inline void ood_rob_retire_defer(ood_rob_ctx_t *ctx, uint64_t seq,
         atomic_store_explicit(&tc->has_retire_defer, 1u, memory_order_relaxed);
     }
     uint32_t slot_idx = (uint32_t)(seq & OOD_TOM_ROB_MASK);
-    ood_tom_slot_t *sl = &tc->slots[slot_idx];
-    sl->retire_fn   = fn;
-    sl->retire_uarg = user_arg;
+    ood_tom_retire_slot_t *rsl = &tc->retire_slots[slot_idx];
+    rsl->fn   = fn;
+    rsl->uarg = user_arg;
     if (payload && payload_bytes > 0u) {
         size_t n = (payload_bytes <= OOD_TOM_RETIRE_PAYLOAD_MAX) ? payload_bytes : OOD_TOM_RETIRE_PAYLOAD_MAX;
-        memcpy(sl->retire_payload, payload, n);
+        memcpy(rsl->payload, payload, n);
     }
 }
 
@@ -1209,11 +1227,27 @@ static void ood_tom_persistent_worker(uint32_t wid, uint32_t num_slots, void *vc
         while (head < tc->total_ops) {
             bool did_work = false;
 
-            /* 1. In-order ROB Retire via unique Retire Token (also drains deferred syscalls!) */
-            if (ood_tom_try_drain_retire(tc)) {
-                did_work = true;
+            /* 1. In-order ROB Retire: zero-atomic fast path in pure compute, or unique Retire Token */
+            if (atomic_load_explicit(&tc->has_retire_defer, memory_order_relaxed) == 0u &&
+                atomic_load_explicit(&tc->has_retire_barrier, memory_order_relaxed) == 0u) {
+                while (head < next_issue) {
+                    uint32_t hs = (uint32_t)(head & OOD_TOM_ROB_MASK);
+                    uint32_t hld = atomic_load_explicit(&tc->slots[hs].lock_done, memory_order_acquire);
+                    if ((hld & OOD_TOM_DONE_BIT) == 0u || (hld & OOD_TOM_GEN_MASK) != ood_tom_seq_gen_(head)) {
+                        break;
+                    }
+                    head++;
+                    did_work = true;
+                }
+                if (did_work) {
+                    atomic_store_explicit(&tc->retire_head, head, memory_order_release);
+                }
+            } else {
+                if (ood_tom_try_drain_retire(tc)) {
+                    did_work = true;
+                }
+                head = atomic_load_explicit(&tc->retire_head, memory_order_acquire);
             }
-            head = atomic_load_explicit(&tc->retire_head, memory_order_acquire);
             if (head >= tc->total_ops) break;
 
             /* 2. Decode & Issue into ROB (packs up to 4 ready ops per MPMC push, zero stall) */
@@ -1232,7 +1266,6 @@ static void ood_tom_persistent_worker(uint32_t wid, uint32_t num_slots, void *vc
                 ood_tom_slot_t *cslot = &tc->slots[cs];
                 cslot->seq         = next_issue;
                 cslot->num_waiters = 0;
-                cslot->retire_fn   = NULL;
                 atomic_store_explicit(&cslot->pending_deps, 1u, memory_order_relaxed);
                 atomic_store_explicit(&cslot->lock_done, ood_tom_seq_gen_(next_issue), memory_order_release);
 
