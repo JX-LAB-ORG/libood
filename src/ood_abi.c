@@ -510,6 +510,48 @@ static void ood_abi_retire_defer_impl(void *ctx, uint64_t seq, void *fn,
                          payload, payload_bytes, user_arg);
 }
 
+static void ood_abi_disjoint_addr_impl(uint64_t total_ops, void *decode_fn, void *op_fn, void *user_arg) {
+    ood_cpu_pool_t *pool = ood_abi_ensure_pool();
+    ood_rob_execute_disjoint_addr(pool, total_ops,
+                                  (ood_rob_decode_fn)decode_fn,
+                                  (ood_rob_op_fn)op_fn,
+                                  user_arg, NULL);
+}
+
+static void ood_abi_disjoint_keys_impl(void *objects, size_t obj_stride, uint32_t num_objects,
+                                       uint64_t total_ops, const void *key_base, size_t key_stride,
+                                       void *op_fn, void *user_arg) {
+    ood_cpu_pool_t *pool = ood_abi_ensure_pool();
+    ood_rob_t rob;
+    ood_rob_t *rob_ptr = NULL;
+    if (objects && obj_stride > 0u && num_objects > 0u) {
+        memset(&rob, 0, sizeof(rob));
+        rob.objects     = objects;
+        rob.obj_stride  = obj_stride;
+        rob.num_objects = num_objects;
+        rob_ptr = &rob;
+    }
+    ood_rob_execute_disjoint_keys(pool, rob_ptr, total_ops, key_base, key_stride,
+                                  (ood_rob_op_fn)op_fn, user_arg, NULL);
+}
+
+static void ood_abi_disjoint_keys_wave_impl(void *objects, size_t obj_stride, uint32_t num_objects,
+                                            uint64_t total_ops, const void *key_base, size_t key_stride,
+                                            void *wave_fn, void *user_arg) {
+    ood_cpu_pool_t *pool = ood_abi_ensure_pool();
+    ood_rob_t rob;
+    ood_rob_t *rob_ptr = NULL;
+    if (objects && obj_stride > 0u && num_objects > 0u) {
+        memset(&rob, 0, sizeof(rob));
+        rob.objects     = objects;
+        rob.obj_stride  = obj_stride;
+        rob.num_objects = num_objects;
+        rob_ptr = &rob;
+    }
+    ood_rob_execute_disjoint_keys_wave(pool, rob_ptr, total_ops, key_base, key_stride,
+                                       (ood_rob_wave_fn)wave_fn, user_arg, NULL);
+}
+
 typedef struct { int fd; } ood_abi_fd_ctx_t;
 static ssize_t ood_abi_fd_read(void *vctx, uint64_t off, size_t len, void *dst) {
     ood_abi_fd_ctx_t *fc = (ood_abi_fd_ctx_t *)vctx;
@@ -638,6 +680,9 @@ static ood_abi_v1_t g_ood_abi_v1 = {
     .tomasulo_wave      = ood_abi_tomasulo_wave_impl,
     .retire_defer       = ood_abi_retire_defer_impl,
     .managed_anon_bytes = ood_abi_managed_anon_bytes,
+    .disjoint_addr      = ood_abi_disjoint_addr_impl,
+    .disjoint_keys      = ood_abi_disjoint_keys_impl,
+    .disjoint_keys_wave = ood_abi_disjoint_keys_wave_impl,
     .reserved           = { NULL }
 };
 

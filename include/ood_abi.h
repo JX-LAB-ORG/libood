@@ -24,7 +24,7 @@ extern "C" {
  * 1. Stable Micro-ABI Identity & Linux auxv Extension
  * ========================================================================= */
 #define OOD_ABI_MAGIC         0x4F4F4431u /* "OOD1" */
-#define OOD_ABI_VERSION       2u
+#define OOD_ABI_VERSION       3u
 
 /* Custom Linux auxv key injected by libood_engine.so into loaded ELFs.
  * Static zero-libc ELFs (e.g. voxc build-elf) scan auxv for AT_OOD_ABI;
@@ -196,6 +196,15 @@ typedef struct ood_abi_v1 {
     void (*retire_defer)(void *ctx, uint64_t seq, void *fn,
                          const void *payload, size_t payload_bytes, void *user_arg);
     uint64_t (*managed_anon_bytes)(void);
+    /* v3 ABI extensions (backward-compatible tail; check version >= 3 / struct_size):
+     * White-box Zero-Collision Disjoint + Big-Cache K=8 MLP + In-Core Super-SIMD Wave */
+    void (*disjoint_addr)(uint64_t total_ops, void *decode_fn, void *op_fn, void *user_arg);
+    void (*disjoint_keys)(void *objects, size_t obj_stride, uint32_t num_objects,
+                          uint64_t total_ops, const void *key_base, size_t key_stride,
+                          void *op_fn, void *user_arg);
+    void (*disjoint_keys_wave)(void *objects, size_t obj_stride, uint32_t num_objects,
+                               uint64_t total_ops, const void *key_base, size_t key_stride,
+                               void *wave_fn, void *user_arg);
     void *reserved[1];
 } ood_abi_v1_t;
 

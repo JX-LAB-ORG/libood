@@ -553,31 +553,17 @@ static int ood_passthrough_pthread_create(void *thr, const void *attr,
     return g_host_pthread_create(thr, attr, start_routine, arg);
 }
 
-static _Atomic uint32_t g_mesa_rr_cursor = 0;
+static _Atomic uint32_t g_pin_rr_cursor = 0;
 
+/* Generic, zero-specialization thread placement:
+ * - On <= 3 logical CPUs, never exclude Core 0 (prevents worker/GC starvation on 2-core hosts).
+ * - On >= 4 logical CPUs with --pin, scatter named threads round-robin across available CPUs. */
 static void ood_apply_smt_pin_for_name(const char *name) {
-    if (!g_loader_pin_smt || !name || g_num_logical_cpus < 2 || g_bg_core_mask == 0) return;
-    uint64_t mask = 0;
-    if (ood_cstr_has(name, "llvmpipe") || ood_cstr_has(name, "lvp") ||
-        ood_cstr_has(name, "gallivm") || ood_cstr_has(name, "mesa") ||
-        ood_cstr_has(name, "shader")) {
-        /* Scatter Mesa render/compute workers across all logical CPUs immediately */
-        uint32_t cpu = atomic_fetch_add_explicit(&g_mesa_rr_cursor, 1, memory_order_relaxed) % g_num_logical_cpus;
-        if (cpu < 64) mask = (1ULL << cpu);
-    } else if (ood_cstr_has(name, "Server thread") || ood_cstr_has(name, "Tick")) {
-        /* Isolate main server tick thread onto dedicated physical core 0 */
-        mask = g_main_core_mask;
-    } else if (ood_cstr_has(name, "GC") || ood_cstr_has(name, "G1") ||
-               ood_cstr_has(name, "Netty") || ood_cstr_has(name, "Worker") ||
-               ood_cstr_has(name, "Compiler") || ood_cstr_has(name, "C1") ||
-               ood_cstr_has(name, "C2") || ood_cstr_has(name, "Tuinity") ||
-               ood_cstr_has(name, "Chunk") || ood_cstr_has(name, "Region") ||
-               ood_cstr_has(name, "IO") || ood_cstr_has(name, "Log4j") ||
-               ood_cstr_has(name, "Async")) {
-        /* Push GC / Netty / Chunk / Tuinity / JIT / Async IO off physical core 0 (and its SMT sibling) */
-        mask = g_bg_core_mask;
-    }
-    if (mask != 0) {
+    (void)name;
+    if (!g_loader_pin_smt || g_num_logical_cpus < 4) return;
+    uint32_t cpu = atomic_fetch_add_explicit(&g_pin_rr_cursor, 1, memory_order_relaxed) % (uint32_t)g_num_logical_cpus;
+    if (cpu < 64u) {
+        uint64_t mask = (1ULL << cpu);
         if (ood_sys_sched_setaffinity(0, sizeof(mask), &mask) == 0) {
             atomic_fetch_add_explicit(&g_stat_smt_pins, 1, memory_order_relaxed);
         }
@@ -585,20 +571,22 @@ static void ood_apply_smt_pin_for_name(const char *name) {
 }
 
 static int ood_passthrough_pthread_mutex_lock(void *mtx) {
-    /* Never call loader-side dlsym() from inside target TLS (dual-ld safe):
-     * only resolve trylock via target-side g_host_dlsym when available. */
-    if (!g_host_pthread_mutex_trylock && g_host_dlsym) {
-        g_host_pthread_mutex_trylock = (host_pthread_mutex_trylock_fn)g_host_dlsym(NULL, "pthread_mutex_trylock");
-    }
-    if (g_host_pthread_mutex_trylock) {
-        for (int i = 0; i < 64; i++) {
-            int rc = g_host_pthread_mutex_trylock(mtx);
-            if (rc == 0) {
-                if (i > 0) atomic_fetch_add_explicit(&g_stat_mtx_spin_wins, 1, memory_order_relaxed);
-                return 0;
+    /* On <= 3 logical CPUs, go straight to host futex lock (never burn the sibling core spinning).
+     * Never call loader-side dlsym() from inside target TLS (dual-ld safe). */
+    if (g_num_logical_cpus >= 4) {
+        if (!g_host_pthread_mutex_trylock && g_host_dlsym) {
+            g_host_pthread_mutex_trylock = (host_pthread_mutex_trylock_fn)g_host_dlsym(NULL, "pthread_mutex_trylock");
+        }
+        if (g_host_pthread_mutex_trylock) {
+            for (int i = 0; i < 16; i++) {
+                int rc = g_host_pthread_mutex_trylock(mtx);
+                if (rc == 0) {
+                    if (i > 0) atomic_fetch_add_explicit(&g_stat_mtx_spin_wins, 1, memory_order_relaxed);
+                    return 0;
+                }
+                if (rc != 16 /* EBUSY */) break;
+                ood_cpu_relax();
             }
-            if (rc != 16 /* EBUSY */) break;
-            ood_cpu_relax();
         }
     }
     return g_host_pthread_mutex_lock(mtx);

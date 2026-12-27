@@ -213,6 +213,19 @@ static int run_child_hop(int hop, const char *self_exe) {
     return 0;
 }
 
+
+static void abi_disj_op(uint64_t seq, ood_rob_ctx_t *ctx, void *varg) {
+    (void)ctx;
+    abi_tom_arg_t *a = (abi_tom_arg_t *)varg;
+    abi_node_t *nd = &a->nodes[a->idx[seq]];
+    nd->val = nd->val * 1.0001 + (double)(seq & 15u) * 0.125;
+    nd->hits++;
+}
+
+static void abi_disj_wave(const uint64_t *seqs, uint32_t count, ood_rob_ctx_t *ctx, void *varg) {
+    for (uint32_t i = 0; i < count; i++) abi_disj_op(seqs[i], ctx, varg);
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     const ood_abi_v1_t *abi = ood_get_abi_v1();
@@ -327,6 +340,36 @@ int main(int argc, char **argv) {
     }
     printf("[Test 3:  AT_OOD_ABI v2 Tomasulo + Retire Token]  %u ops, %zu in-order retires [BIT-EXACT]\n",
            n_ops, garg.log_pos);
+
+    
+    /* 4. AT_OOD_ABI v3 White-Box Disjoint Keys + Super-SIMD Wave */
+    if (abi->version < 3u || !abi->disjoint_keys || !abi->disjoint_keys_wave || !abi->disjoint_addr) {
+        fprintf(stderr, "[FAIL] AT_OOD_ABI v3 disjoint hooks missing (ver=%u)\n", abi->version);
+        return 9;
+    }
+    for (uint32_t i = 0; i < n_nodes; i++) {
+        ref[i].val = got[i].val = (double)i * 0.25 + 1.0;
+        ref[i].hits = got[i].hits = 0;
+    }
+    for (uint32_t i = 0; i < n_ops; i++) abi_disj_op(i, NULL, &rarg);
+    abi->disjoint_keys(got, sizeof(abi_node_t), n_nodes, n_ops, idx, sizeof(uint32_t), (void *)abi_disj_op, &garg);
+    for (uint32_t i = 0; i < n_nodes; i++) {
+        if (ref[i].hits != got[i].hits || fabs(ref[i].val - got[i].val) > 1e-12) {
+            fprintf(stderr, "[FAIL] ABI v3 disjoint_keys mismatch at node %u\n", i);
+            return 10;
+        }
+        got[i].val = (double)i * 0.25 + 1.0;
+        got[i].hits = 0;
+    }
+    abi->disjoint_keys_wave(got, sizeof(abi_node_t), n_nodes, n_ops, idx, sizeof(uint32_t), (void *)abi_disj_wave, &garg);
+    for (uint32_t i = 0; i < n_nodes; i++) {
+        if (ref[i].hits != got[i].hits || fabs(ref[i].val - got[i].val) > 1e-12) {
+            fprintf(stderr, "[FAIL] ABI v3 disjoint_keys_wave mismatch at node %u\n", i);
+            return 11;
+        }
+    }
+    printf("[Test 4:  AT_OOD_ABI v3 Disjoint Keys + Wave]     %u ops via white-box ABI v%u [BIT-EXACT]\n",
+           n_ops, abi->version);
 
     free(ref); free(got); free(idx); free(ref_log); free(got_log);
     printf("ALL ABI CHAIN & SAME-SPACE MERGE TESTS PASSED!\n");
