@@ -56,6 +56,9 @@ OMP_1.0 {
 LIBOOD_0.6 {
     global:
         ood_*;
+        execve;
+        posix_spawn;
+        mmap;
     local:
         *;
 };

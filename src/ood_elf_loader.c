@@ -582,7 +582,11 @@ static void ood_apply_smt_pin_for_name(const char *name) {
 }
 
 static int ood_passthrough_pthread_mutex_lock(void *mtx) {
-    if (!g_host_pthread_mutex_trylock) g_host_pthread_mutex_trylock = (host_pthread_mutex_trylock_fn)dlsym(RTLD_DEFAULT, "pthread_mutex_trylock");
+    /* Never call loader-side dlsym() from inside target TLS (dual-ld safe):
+     * only resolve trylock via target-side g_host_dlsym when available. */
+    if (!g_host_pthread_mutex_trylock && g_host_dlsym) {
+        g_host_pthread_mutex_trylock = (host_pthread_mutex_trylock_fn)g_host_dlsym(NULL, "pthread_mutex_trylock");
+    }
     if (g_host_pthread_mutex_trylock) {
         for (int i = 0; i < 64; i++) {
             int rc = g_host_pthread_mutex_trylock(mtx);
@@ -2652,8 +2656,10 @@ void __attribute__((noreturn)) ood_elf_load_and_jump(int target_argc, char **tar
         else g_gemm_mode = 0;
     }
     const char *env_sh = getenv("OOD_SHELL_ACTIVE");
-    g_shell_active = (env_sh && env_sh[0] == '1') ? 1 : 0;
+    const char *env_cl = getenv("OOD_CHAIN_LOADER");
+    g_shell_active = ((env_sh && env_sh[0] == '1') || (env_cl && env_cl[0] == '1')) ? 1 : 0;
     const char *env_self = getenv("OOD_ENGINE_SELF");
+    if (!env_self || !env_self[0]) env_self = getenv("OOD_ENGINE_SELF_PATH");
     if (env_self && env_self[0]) {
         snprintf(g_engine_self_path, sizeof(g_engine_self_path), "%s", env_self);
     } else {

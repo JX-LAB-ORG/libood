@@ -15,7 +15,15 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <spawn.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
+
+extern char **environ;
 
 #define OOD_PAGE_SIZE_U64 4096ULL
 #define OOD_PAGE_DOWN(x)  ((x) & ~(OOD_PAGE_SIZE_U64 - 1ULL))
@@ -370,6 +378,7 @@ int ood_elf_map_stream(const ood_page_provider_t *provider, ood_stream_elf_info_
         }
     }
 
+    out_info->is_pie     = (ehdr.e_type == ET_DYN);
     out_info->base_mem   = base_mem;
     out_info->total_span = total_span;
     out_info->load_bias  = load_bias;
@@ -451,6 +460,165 @@ static uint64_t ood_abi_get_proof_flags_impl(void) {
     return atomic_load_explicit(&g_abi_proof_flags, memory_order_acquire);
 }
 
+static _Atomic uint64_t g_ood_managed_anon_bytes = 0ULL;
+
+void ood_abi_record_anon_bytes(size_t bytes) {
+    atomic_fetch_add_explicit(&g_ood_managed_anon_bytes, (uint64_t)bytes, memory_order_relaxed);
+}
+
+uint64_t ood_abi_managed_anon_bytes(void) {
+    return atomic_load_explicit(&g_ood_managed_anon_bytes, memory_order_relaxed);
+}
+
+int ood_abi_merge_map_elf(const ood_page_provider_t *provider, ood_stream_elf_info_t *out_info) {
+    if (!provider || !out_info) return -EINVAL;
+    if (ood_elf_map_stream(provider, out_info) != 0) return -ENOEXEC;
+    /* Strict safety invariant: only merge into the current address space if the ELF
+     * is PIE, has no PT_INTERP/PT_TLS, and carries OOD_HINT_MERGE_SAFE (no independent
+     * anonymous memory / private heap assumptions). */
+    if (!ood_elf_is_merge_safe(out_info)) {
+        ood_elf_unmap_stream(out_info);
+        memset(out_info, 0, sizeof(*out_info));
+        return -EPERM;
+    }
+    return 0;
+}
+
+void ood_abi_merge_unmap_elf(const ood_stream_elf_info_t *info) {
+    ood_elf_unmap_stream(info);
+}
+
+static void ood_abi_tomasulo_addr_impl(uint64_t total_ops, void *decode_fn, void *op_fn, void *user_arg) {
+    ood_cpu_pool_t *pool = ood_abi_ensure_pool();
+    ood_rob_execute_tomasulo_addr(pool, total_ops,
+                                  (ood_rob_decode_fn)decode_fn,
+                                  (ood_rob_op_fn)op_fn,
+                                  user_arg, NULL);
+}
+
+static void ood_abi_tomasulo_wave_impl(uint64_t total_ops, void *decode_fn, void *wave_fn, void *user_arg) {
+    ood_cpu_pool_t *pool = ood_abi_ensure_pool();
+    ood_rob_execute_tomasulo_wave(pool, total_ops,
+                                  (ood_rob_decode_fn)decode_fn,
+                                  (ood_rob_wave_fn)wave_fn,
+                                  user_arg, NULL);
+}
+
+static void ood_abi_retire_defer_impl(void *ctx, uint64_t seq, void *fn,
+                                      const void *payload, size_t payload_bytes, void *user_arg) {
+    ood_rob_retire_defer((ood_rob_ctx_t *)ctx, seq, (ood_rob_retire_fn)fn,
+                         payload, payload_bytes, user_arg);
+}
+
+typedef struct { int fd; } ood_abi_fd_ctx_t;
+static ssize_t ood_abi_fd_read(void *vctx, uint64_t off, size_t len, void *dst) {
+    ood_abi_fd_ctx_t *fc = (ood_abi_fd_ctx_t *)vctx;
+    return pread(fc->fd, dst, len, (off_t)off);
+}
+
+static int ood_abi_resolve_engine_path(char *buf, size_t bufsz) {
+    const char *envp = getenv("OOD_ENGINE_SELF_PATH");
+    if (envp && envp[0] && access(envp, X_OK) == 0) {
+        snprintf(buf, bufsz, "%s", envp);
+        return 0;
+    }
+    Dl_info dli;
+    if (dladdr((void *)ood_get_abi_v1, &dli) && dli.dli_fname &&
+        strstr(dli.dli_fname, "libood_engine") != NULL &&
+        access(dli.dli_fname, X_OK) == 0) {
+        snprintf(buf, bufsz, "%s", dli.dli_fname);
+        return 0;
+    }
+    return -1;
+}
+
+int ood_abi_spawn_loader(const char *path, char *const argv[], char *const envp[],
+                         uint32_t flags, int *out_exit_code) {
+    if (!path || !path[0]) return -EINVAL;
+    if (out_exit_code) *out_exit_code = -1;
+
+    /* 1. Optional Same-Space Merge (strictly ONLY when OOD_SPAWN_MERGE_IF_SAFE AND
+     *    the ELF proves OOD_HINT_MERGE_SAFE with no PT_INTERP/PT_TLS/independent anon mem). */
+    if ((flags & OOD_SPAWN_MERGE_IF_SAFE) != 0u) {
+        int fd = open(path, O_RDONLY);
+        if (fd >= 0) {
+            struct stat st;
+            if (fstat(fd, &st) == 0 && st.st_size > 0) {
+                ood_abi_fd_ctx_t fctx = { .fd = fd };
+                ood_page_provider_t prov = {
+                    .ctx = &fctx,
+                    .read_at = ood_abi_fd_read,
+                    .total_size = (uint64_t)st.st_size,
+                    .virtual_name = path
+                };
+                ood_stream_elf_info_t info;
+                if (ood_abi_merge_map_elf(&prov, &info) == 0) {
+                    close(fd);
+                    int argc = 0;
+                    if (argv) { while (argv[argc]) argc++; }
+                    char *fallback_argv[2] = { (char *)path, NULL };
+                    ood_merged_entry_fn entry_fn = (ood_merged_entry_fn)(uintptr_t)info.entry;
+                    int rc = entry_fn(ood_get_abi_v1(), argv ? argc : 1, argv ? argv : fallback_argv);
+                    ood_abi_merge_unmap_elf(&info);
+                    if (out_exit_code) *out_exit_code = rc;
+                    return 0;
+                }
+            }
+            close(fd);
+        }
+    }
+
+    /* 2. Chained Loader Launch in independent VA space (safe for independent anon mmap/heaps). */
+    char engine_path[PATH_MAX];
+    int use_loader = (ood_abi_resolve_engine_path(engine_path, sizeof(engine_path)) == 0);
+
+    /* Guard against self-recursion via dev+ino check */
+    if (use_loader) {
+        struct stat st_eng, st_tgt;
+        if (stat(engine_path, &st_eng) == 0 && stat(path, &st_tgt) == 0 &&
+            st_eng.st_dev == st_tgt.st_dev && st_eng.st_ino == st_tgt.st_ino) {
+            use_loader = 0;
+        }
+    }
+
+    int orig_argc = 0;
+    if (argv) { while (argv[orig_argc]) orig_argc++; }
+    size_t n_new = (size_t)(use_loader ? (orig_argc > 0 ? orig_argc + 1 : 2) : (orig_argc > 0 ? orig_argc : 1));
+    char **new_argv = (char **)calloc(n_new + 1u, sizeof(char *));
+    if (!new_argv) return -ENOMEM;
+
+    size_t idx = 0;
+    if (use_loader) {
+        new_argv[idx++] = engine_path;
+        new_argv[idx++] = (char *)path;
+        for (int i = 1; i < orig_argc; i++) new_argv[idx++] = argv[i];
+    } else {
+        new_argv[idx++] = (orig_argc > 0) ? argv[0] : (char *)path;
+        for (int i = 1; i < orig_argc; i++) new_argv[idx++] = argv[i];
+    }
+    new_argv[idx] = NULL;
+
+    pid_t pid = -1;
+    char *const *use_env = envp ? envp : environ;
+    int rc = posix_spawn(&pid, use_loader ? engine_path : path, NULL, NULL, new_argv, use_env);
+    free(new_argv);
+    if (rc != 0) return -rc;
+
+    int status = 0;
+    pid_t wrc;
+    do {
+        wrc = waitpid(pid, &status, 0);
+    } while (wrc < 0 && errno == EINTR);
+    if (wrc != pid) return -ECHILD;
+
+    if (out_exit_code) {
+        if (WIFEXITED(status)) *out_exit_code = WEXITSTATUS(status);
+        else if (WIFSIGNALED(status)) *out_exit_code = 128 + WTERMSIG(status);
+        else *out_exit_code = -1;
+    }
+    return 0;
+}
+
 static ood_abi_v1_t g_ood_abi_v1 = {
     .magic              = OOD_ABI_MAGIC,
     .version            = OOD_ABI_VERSION,
@@ -463,7 +631,14 @@ static ood_abi_v1_t g_ood_abi_v1 = {
     .arena_alloc        = ood_arena_alloc,
     .arena_free         = ood_arena_free,
     .get_proof_flags    = ood_abi_get_proof_flags_impl,
-    .reserved           = { NULL, NULL, NULL, NULL }
+    .spawn_loader       = ood_abi_spawn_loader,
+    .merge_map_elf      = ood_abi_merge_map_elf,
+    .merge_unmap_elf    = ood_abi_merge_unmap_elf,
+    .tomasulo_addr      = ood_abi_tomasulo_addr_impl,
+    .tomasulo_wave      = ood_abi_tomasulo_wave_impl,
+    .retire_defer       = ood_abi_retire_defer_impl,
+    .managed_anon_bytes = ood_abi_managed_anon_bytes,
+    .reserved           = { NULL }
 };
 
 void ood_abi_set_proof_flags(uint64_t flags) {

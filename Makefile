@@ -32,9 +32,11 @@ test: libood.a tests/test_libood_cpu.c tests/test_ssimd_bench.c tests/test_ood_s
 	./test_tomasulo_addr_retire
 	$(CC) $(CFLAGS) tests/test_tomasulo_wave_cache.c libood.a -o test_tomasulo_wave_cache -pthread -lm
 	./test_tomasulo_wave_cache
+	$(CC) $(CFLAGS) tests/test_abi_chain_merge.c libood.a -o test_abi_chain_merge -pthread -lm -ldl
+	./test_abi_chain_merge
 
 clean:
-	rm -f $(OBJS) libood.a libood_engine.so test_libood_cpu test_ood_smt test_ssimd_bench bench_bucket bench_ssimd_suite bench_rob bench_tailpipe_8core test_fork_loop test_causal_and_fixes test_tomasulo_addr_retire test_tomasulo_wave_cache test_omp_regressions bench_eco_v090
+	rm -f $(OBJS) libood.a libood_engine.so test_libood_cpu test_ood_smt test_ssimd_bench bench_bucket bench_ssimd_suite bench_rob bench_tailpipe_8core test_fork_loop test_causal_and_fixes test_tomasulo_addr_retire test_tomasulo_wave_cache test_omp_regressions bench_eco_v090 test_abi_chain_merge
 
 libood_engine.so: src/ood_engine.c src/ood_elf_loader.c src/ood_abi.c src/ood_cpu.c src/ood_reduce.c src/ood_ssimd.c src/ood_hetero.c src/ood_gemm.c libood_engine.map $(HDRS)
 	$(CC) $(CFLAGS) -fPIC -shared -Iinclude src/ood_engine.c src/ood_elf_loader.c src/ood_abi.c src/ood_cpu.c src/ood_reduce.c src/ood_ssimd.c src/ood_hetero.c src/ood_gemm.c \

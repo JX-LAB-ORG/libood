@@ -24,13 +24,15 @@ extern "C" {
  * 1. Stable Micro-ABI Identity & Linux auxv Extension
  * ========================================================================= */
 #define OOD_ABI_MAGIC         0x4F4F4431u /* "OOD1" */
-#define OOD_ABI_VERSION       1u
+#define OOD_ABI_VERSION       2u
 
 /* Custom Linux auxv key injected by libood_engine.so into loaded ELFs.
  * Static zero-libc ELFs (e.g. voxc build-elf) scan auxv for AT_OOD_ABI;
  * if present, a_un.a_val is a valid `const ood_abi_v1_t *`. If absent,
  * the binary runs standalone with its own lightweight fallback. */
 #define AT_OOD_ABI            0x4F4Fu
+
+struct ood_abi_v1;
 
 /* =========================================================================
  * 2. Optional .note.voxc ELF PT_NOTE Proof Descriptor (32 bytes)
@@ -45,6 +47,11 @@ extern "C" {
 #define OOD_HINT_ZERO_LIBC      (1ULL << 1) /* Pure static syscall-only ELF (no ld-linux / no libc) */
 #define OOD_HINT_HAS_DYN_ISLAND (1ULL << 2) /* Contains dynamic island fallback */
 #define OOD_HINT_SIMD_CLEAN     (1ULL << 3) /* Loops are SIMD-aligned & vectorization-clean */
+#define OOD_HINT_MERGE_SAFE     (1ULL << 4) /* Pure Arena / no independent anonymous mmap -> safe for same-space merge */
+
+/* Flags for ood_abi_spawn_loader() */
+#define OOD_SPAWN_CHAIN_LOADER  0u          /* Always launch via libood loader in independent VA space */
+#define OOD_SPAWN_MERGE_IF_SAFE (1u << 0)   /* Merge into current VA space ONLY if ood_elf_is_merge_safe() holds */
 
 typedef struct {
     uint32_t magic;            /* OOD_NOTE_VOXC_MAGIC ("VOXC") */
@@ -95,6 +102,7 @@ typedef struct {
     uintptr_t phdr_addr;
     uint16_t  phent;
     uint16_t  phnum;
+    bool      is_pie;
     bool      has_interp;
     bool      has_tls;
     bool      has_voxc_note;
@@ -107,6 +115,16 @@ typedef struct {
  * Returns 0 on success, -1 on error. Release with ood_elf_unmap_stream(). */
 int  ood_elf_map_stream(const ood_page_provider_t *provider, ood_stream_elf_info_t *out_info);
 void ood_elf_unmap_stream(const ood_stream_elf_info_t *info);
+
+/* Returns true iff the mapped ELF is PIE, has no PT_INTERP/PT_TLS, and explicitly
+ * carries OOD_HINT_MERGE_SAFE (no independent anonymous memory / private heap). */
+static inline bool ood_elf_is_merge_safe(const ood_stream_elf_info_t *info) {
+    return info && info->is_pie && !info->has_interp && !info->has_tls &&
+           ((info->voxc_proof_flags & OOD_HINT_MERGE_SAFE) != 0ULL);
+}
+
+/* Merged in-process ELF entry signature when invoked via OOD_SPAWN_MERGE_IF_SAFE */
+typedef int (*ood_merged_entry_fn)(const struct ood_abi_v1 *abi, int argc, char *const argv[]);
 
 /* Map and immediately jump into a streamed ELF64 image (injecting AT_OOD_ABI). */
 void __attribute__((noreturn)) ood_elf_exec_stream(const ood_page_provider_t *provider,
@@ -168,15 +186,36 @@ typedef struct ood_abi_v1 {
     /* Query current .note.voxc proof flags */
     uint64_t (*get_proof_flags)(void);
 
-    /* Reserved slots for ABI-compatible v1.x extensions */
-    void *reserved[4];
+    /* v2 ABI extensions (backward-compatible tail; check struct_size / version >= 2) */
+    int  (*spawn_loader)(const char *path, char *const argv[], char *const envp[],
+                         uint32_t flags, int *out_exit_code);
+    int  (*merge_map_elf)(const ood_page_provider_t *provider, ood_stream_elf_info_t *out_info);
+    void (*merge_unmap_elf)(const ood_stream_elf_info_t *info);
+    void (*tomasulo_addr)(uint64_t total_ops, void *decode_fn, void *op_fn, void *user_arg);
+    void (*tomasulo_wave)(uint64_t total_ops, void *decode_fn, void *wave_fn, void *user_arg);
+    void (*retire_defer)(void *ctx, uint64_t seq, void *fn,
+                         const void *payload, size_t payload_bytes, void *user_arg);
+    uint64_t (*managed_anon_bytes)(void);
+    void *reserved[1];
 } ood_abi_v1_t;
 
-/* Retrieve process-global stable v1 ABI vtable (safe to call from Host plugins & ELFs). */
+/* Retrieve process-global stable ABI vtable (safe to call from Host plugins & ELFs). */
 const ood_abi_v1_t *ood_get_abi_v1(void);
 
 /* Update active .note.voxc proof flags (called internally by loader or test harness). */
 void ood_abi_set_proof_flags(uint64_t flags);
+
+/* Explicit chained loader spawn (or same-space merge if OOD_SPAWN_MERGE_IF_SAFE & merge-safe). */
+int ood_abi_spawn_loader(const char *path, char *const argv[], char *const envp[],
+                         uint32_t flags, int *out_exit_code);
+
+/* Strict same-space ELF merge mapper: rejects any ELF that fails ood_elf_is_merge_safe(). */
+int ood_abi_merge_map_elf(const ood_page_provider_t *provider, ood_stream_elf_info_t *out_info);
+void ood_abi_merge_unmap_elf(const ood_stream_elf_info_t *info);
+
+/* Anonymous contiguous memory ledger tracked by libood ABI / mmap fulfillment. */
+void     ood_abi_record_anon_bytes(size_t bytes);
+uint64_t ood_abi_managed_anon_bytes(void);
 
 #ifdef __cplusplus
 }

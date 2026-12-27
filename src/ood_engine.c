@@ -29,6 +29,8 @@
 #include <string.h>
 #include <stdatomic.h>
 #include <pthread.h>
+#include <dlfcn.h>
+#include <sys/mman.h>
 #include <unistd.h>
 #include <limits.h>
 #include <sched.h>
@@ -747,6 +749,100 @@ static void ood_dispatch_universal(int target_argc, char **target_argv, char **e
 }
 
 
+
+/* =========================================================================
+ * Standard System ABI Fulfillment (Zero-Trap, Raw-Syscall Chained Loader & Anon-Memory Ledger)
+ *   - execve / posix_spawn : transparently routes ELF64 child launches through libood_engine.so
+ *                            when OOD_CHAIN_LOADER=1 (independent VA space, AT_OOD_ABI propagated).
+ *   - mmap                 : raw SYS_mmap passthrough + automatic MADV_HUGEPAGE & ledger for >=2MB
+ *                            anonymous contiguous mappings (zero dlsym recursion, async-signal-safe).
+ * ========================================================================= */
+static int ood_sys_is_chainable_elf64(const char *path, const char *self_path) {
+    if (!path || !path[0] || !self_path || !self_path[0]) return 0;
+    const char *cl = getenv("OOD_CHAIN_LOADER");
+    if (!cl || cl[0] != '1') return 0;
+    struct stat st_self, st_tgt;
+    if (stat(self_path, &st_self) != 0 || stat(path, &st_tgt) != 0) return 0;
+    if (!S_ISREG(st_tgt.st_mode)) return 0;
+    if (st_self.st_dev == st_tgt.st_dev && st_self.st_ino == st_tgt.st_ino) return 0;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    uint8_t hdr[5];
+    ssize_t r = read(fd, hdr, sizeof(hdr));
+    close(fd);
+    return (r == 5 && hdr[0] == 0x7Fu && hdr[1] == 'E' && hdr[2] == 'L' &&
+            hdr[3] == 'F' && hdr[4] == 2u) ? 1 : 0;
+}
+
+int execve(const char *path, char *const argv[], char *const envp[]) {
+    const char *self_path = getenv("OOD_ENGINE_SELF_PATH");
+    if (ood_sys_is_chainable_elf64(path, self_path)) {
+        int argc = 0;
+        while (argv[argc] && argc < 252) argc++;
+        if (argv[argc] == NULL) {
+            char *new_argv[256];
+            int idx = 0;
+            new_argv[idx++] = (char *)self_path;
+            new_argv[idx++] = (char *)path;
+            for (int i = 1; i < argc; i++) new_argv[idx++] = argv[i];
+            new_argv[idx] = NULL;
+            long rc = syscall(SYS_execve, self_path, new_argv, envp);
+            if (rc < 0) { errno = (int)(-rc); return -1; }
+            return (int)rc;
+        }
+    }
+    long rc = syscall(SYS_execve, path, argv, envp);
+    if (rc < 0) { errno = (int)(-rc); return -1; }
+    return (int)rc;
+}
+
+typedef int (*ood_real_posix_spawn_fn)(pid_t *, const char *,
+                                       const posix_spawn_file_actions_t *,
+                                       const posix_spawnattr_t *,
+                                       char *const[], char *const[]);
+static ood_real_posix_spawn_fn g_real_posix_spawn = NULL;
+
+int posix_spawn(pid_t *pid, const char *path,
+                const posix_spawn_file_actions_t *file_actions,
+                const posix_spawnattr_t *attrp,
+                char *const argv[], char *const envp[]) {
+    if (!g_real_posix_spawn) {
+        g_real_posix_spawn = (ood_real_posix_spawn_fn)dlsym(RTLD_NEXT, "posix_spawn");
+        if (!g_real_posix_spawn) return ENOSYS;
+    }
+    const char *self_path = getenv("OOD_ENGINE_SELF_PATH");
+    if (ood_sys_is_chainable_elf64(path, self_path)) {
+        int argc = 0;
+        while (argv[argc] && argc < 252) argc++;
+        if (argv[argc] == NULL) {
+            char *new_argv[256];
+            int idx = 0;
+            new_argv[idx++] = (char *)self_path;
+            new_argv[idx++] = (char *)path;
+            for (int i = 1; i < argc; i++) new_argv[idx++] = argv[i];
+            new_argv[idx] = NULL;
+            return g_real_posix_spawn(pid, self_path, file_actions, attrp, new_argv, envp);
+        }
+    }
+    return g_real_posix_spawn(pid, path, file_actions, attrp, argv, envp);
+}
+
+void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t offset) {
+    long rc = syscall(SYS_mmap, addr, len, prot, flags, fd, offset);
+    if ((unsigned long)rc >= (unsigned long)-4095L) {
+        errno = (int)(-rc);
+        return MAP_FAILED;
+    }
+    void *p = (void *)rc;
+    if ((flags & MAP_ANONYMOUS) && !(flags & MAP_FIXED) && len >= (2u << 20)) {
+#ifdef MADV_HUGEPAGE
+        (void)madvise(p, len, MADV_HUGEPAGE);
+#endif
+        ood_abi_record_anon_bytes(len);
+    }
+    return p;
+}
+
 static void __attribute__((used, noreturn)) ood_engine_main(int argc, char **argv) {
     char **envp = &argv[argc + 1];
     int argi = 1;
@@ -928,6 +1024,20 @@ static void __attribute__((used, noreturn)) ood_engine_main(int argc, char **arg
 
     if (direct_load) {
         (void)envp;
+        char self_p[PATH_MAX];
+        ssize_t sn = readlink("/proc/self/exe", self_p, sizeof(self_p) - 1);
+        if (sn > 0) {
+            self_p[sn] = '\0';
+            setenv("OOD_ENGINE_SELF_PATH", self_p, 1);
+        }
+        if (!getenv("OOD_CHAIN_LOADER")) {
+            setenv("OOD_CHAIN_LOADER", "1", 1);
+        }
+        const char *d_env = getenv("OOD_CHAIN_DEPTH");
+        int depth = (d_env && d_env[0]) ? atoi(d_env) + 1 : 1;
+        char depth_buf[16];
+        snprintf(depth_buf, sizeof(depth_buf), "%d", depth);
+        setenv("OOD_CHAIN_DEPTH", depth_buf, 1);
         ood_engine_preinit();
         ood_dispatch_universal(argc - argi, &argv[argi], environ, verbose_flag);
     }
