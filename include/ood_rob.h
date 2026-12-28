@@ -1817,23 +1817,30 @@ static inline void ood_rob_execute_tomasulo_obj_wave(ood_cpu_pool_t *pool, ood_r
  *       * 100% mathematically bit-exact, zero squashes, zero deadlocks, TSan-clean.
  * ========================================================================= */
 #define OOD_DISJ_CHUNK_SIZE  256u
-#define OOD_DISJ_WIN_SIZE    2048u
-#define OOD_DISJ_MAX_LV      32u
-#define OOD_DISJ_MAX_BINS    512u
+#define OOD_DISJ_WIN_SIZE    4096u
+#define OOD_DISJ_MAX_LV      16u
 #define OOD_DISJ_TBL_SIZE    8192u
 #define OOD_DISJ_TBL_MASK    (OOD_DISJ_TBL_SIZE - 1u)
+#define OOD_MW_PKT_SIZE      64u
+#define OOD_MW_MAX_CLUSTERS  16u
+#define OOD_MW_NBUFS         4u
+#define OOD_MW_BUF_MASK      (OOD_MW_NBUFS - 1u)
 
 typedef struct {
-    _Alignas(64) uint32_t obj_lv[OOD_DISJ_TBL_SIZE]; /* (epoch << 16) | last_level */
-    uint32_t              epoch;
-    uint16_t              ev_bin[OOD_DISJ_WIN_SIZE]; /* lv * nt + owner (or lv if nt > 16) */
-    uint32_t              ev_id0[OOD_DISJ_WIN_SIZE];
-    uint32_t              ev_id1[OOD_DISJ_WIN_SIZE];
-    uint64_t              ordered_seqs[OOD_DISJ_WIN_SIZE];
-    uint32_t              ordered_id0[OOD_DISJ_WIN_SIZE];
-    uint32_t              ordered_id1[OOD_DISJ_WIN_SIZE];
-    uint32_t              bin_off[OOD_DISJ_MAX_BINS + 1u];
-} ood_disj_causal_state_t;
+    uint32_t s0;
+    uint32_t s1;
+} ood_mw_slice_t;
+
+typedef struct {
+    uint64_t c0;
+    uint32_t wlen;
+    uint32_t n_lvs;
+    uint32_t n_clusters;
+    ood_mw_slice_t slices[OOD_DISJ_MAX_LV][OOD_MW_MAX_CLUSTERS];
+    _Alignas(64) _Atomic uint64_t cur_gen[OOD_DISJ_MAX_LV][OOD_MW_MAX_CLUSTERS];
+    _Alignas(64) _Atomic uint32_t lv_rem[OOD_DISJ_MAX_LV];
+    _Alignas(64) uint16_t ord[OOD_DISJ_WIN_SIZE];
+} ood_mw_buf_t;
 
 typedef struct {
     ood_rob_t               *rob;
@@ -1845,376 +1852,514 @@ typedef struct {
     ood_rob_op_fn            op_fn;
     ood_rob_wave_fn          wave_fn;
     void                    *user_arg;
-    ood_disj_causal_state_t *cstate;
     uint32_t                 nt;
-    uint32_t                 nt_mask;
+    uint32_t                 n_clusters;
+    uint32_t                 cl_mask;
     uint32_t                 cl_shift;
-    uint32_t                 owner_shift;
+    uint32_t                 soft_shift;
     uint32_t                 spin_limit;
-    bool                     use_owner_bins;
 
-    /* Published by Core 0 before each window's start barrier */
-    uint32_t                 cur_wlen;
-    uint32_t                 cur_par_lv_end;
+    ood_mw_buf_t             bufs[OOD_MW_NBUFS];
+    _Alignas(64) _Atomic uint64_t cur_wave;              /* [gen:32 | bid:16 | lv:16], 0 = idle */
+    _Alignas(64) _Atomic uint32_t buf_state[OOD_MW_NBUFS]; /* 0=free, 1=decoded, 2=executing */
+    _Alignas(64) _Atomic uint32_t tok_gen;
+    _Alignas(64) _Atomic uint32_t exec_bid;
+    _Alignas(64) _Atomic uint32_t done;
+} ood_mw_ctx_t;
 
-    _Alignas(64) _Atomic uint32_t bar_arrived;
-    _Alignas(64) _Atomic uint32_t bar_sense;
-} ood_disj_ctx_t;
+static inline uint64_t ood_mw_pack_tok_(uint32_t gen, uint32_t bid, uint32_t lv) {
+    return ((uint64_t)gen << 32) | ((uint64_t)(bid & 0xFFFFu) << 16) | (uint64_t)(lv & 0xFFFFu);
+}
 
-static inline void ood_disj_barrier_(ood_disj_ctx_t *dc, uint32_t nt, uint32_t *local_sense) {
-    uint32_t my_sense = (*local_sense) ^ 1u;
-    *local_sense = my_sense;
-    if (atomic_fetch_add_explicit(&dc->bar_arrived, 1u, memory_order_acq_rel) == (nt - 1u)) {
-        atomic_store_explicit(&dc->bar_arrived, 0u, memory_order_relaxed);
-        atomic_store_explicit(&dc->bar_sense, my_sense, memory_order_release);
+/* Single-core direct 1..8-wide bloom-filtered wave helper (used ONLY when nt <= 1 or avail_cpus <= 1) */
+static inline void ood_disj_exec_1t_wave_(uint64_t seq0, uint64_t seq1,
+                                          ood_rob_decode_fn decode_fn,
+                                          const uint8_t *key0_base, const uint8_t *key1_base,
+                                          size_t key_stride,
+                                          ood_rob_wave_fn wave_fn, ood_rob_ctx_t *dctx,
+                                          void *uarg) {
+    uint64_t seq = seq0;
+    if (key0_base) {
+        if (key1_base) {
+            while (seq < seq1) {
+                uint64_t wseqs[8];
+                uint32_t wids[16];
+                uint32_t wn = 0u, nids = 0u;
+                uint64_t bm = 0ULL;
+                while (seq < seq1 && wn < 8u) {
+                    uint32_t a0, a1;
+                    memcpy(&a0, key0_base + seq * key_stride, sizeof(uint32_t));
+                    memcpy(&a1, key1_base + seq * key_stride, sizeof(uint32_t));
+                    uint64_t m = (1ULL << (a0 & 63u)) |
+                                 ((a1 != UINT32_MAX) ? (1ULL << (a1 & 63u)) : 0ULL);
+                    if (__builtin_expect(((bm & m) != 0ULL), 0)) {
+                        bool clash = false;
+                        for (uint32_t k = 0u; k < nids; k++) {
+                            if (wids[k] == a0 || (a1 != UINT32_MAX && wids[k] == a1)) {
+                                clash = true; break;
+                            }
+                        }
+                        if (clash) break;
+                    }
+                    bm |= m;
+                    wseqs[wn++] = seq;
+                    wids[nids++] = a0;
+                    if (a1 != UINT32_MAX) wids[nids++] = a1;
+                    seq++;
+                }
+                wave_fn(wseqs, wn, dctx, uarg);
+            }
+        } else {
+            while (seq < seq1) {
+                uint64_t wseqs[8];
+                uint32_t wids[8];
+                uint32_t wn = 0u;
+                uint64_t bm = 0ULL;
+                while (seq < seq1 && wn < 8u) {
+                    uint32_t a0;
+                    memcpy(&a0, key0_base + seq * key_stride, sizeof(uint32_t));
+                    uint64_t m = 1ULL << (a0 & 63u);
+                    if (__builtin_expect(((bm & m) != 0ULL), 0)) {
+                        bool clash = false;
+                        for (uint32_t k = 0u; k < wn; k++) {
+                            if (wids[k] == a0) { clash = true; break; }
+                        }
+                        if (clash) break;
+                    }
+                    bm |= m;
+                    wseqs[wn] = seq;
+                    wids[wn]  = a0;
+                    wn++;
+                    seq++;
+                }
+                wave_fn(wseqs, wn, dctx, uarg);
+            }
+        }
     } else {
-        uint32_t spins = 0u;
-        const uint32_t slim = dc->spin_limit;
-        while (atomic_load_explicit(&dc->bar_sense, memory_order_acquire) != my_sense) {
-            if (++spins < slim) ood_tom_pause_();
-            else { sched_yield(); spins = 0u; }
+        while (seq < seq1) {
+            uint64_t wseqs[8];
+            uint32_t wids[16];
+            uint32_t wn = 0u, nids = 0u;
+            uint64_t bm = 0ULL;
+            while (seq < seq1 && wn < 8u) {
+                ood_rob_uop_t uop;
+                uop.n_objs  = 0u;
+                uop.n_addrs = 0u;
+                decode_fn(seq, &uop, uarg);
+                if (uop.n_objs > 2u) {
+                    if (wn > 0u) break;
+                    wseqs[wn++] = seq++;
+                    break;
+                }
+                uint32_t a0 = (uop.n_objs >= 1u) ? uop.obj_ids[0] : UINT32_MAX;
+                uint32_t a1 = (uop.n_objs >= 2u) ? uop.obj_ids[1] : UINT32_MAX;
+                uint64_t m = ((a0 != UINT32_MAX) ? (1ULL << (a0 & 63u)) : 0ULL) |
+                             ((a1 != UINT32_MAX) ? (1ULL << (a1 & 63u)) : 0ULL);
+                if (__builtin_expect(((bm & m) != 0ULL), 0)) {
+                    bool clash = false;
+                    for (uint32_t k = 0u; k < nids; k++) {
+                        if ((a0 != UINT32_MAX && wids[k] == a0) ||
+                            (a1 != UINT32_MAX && wids[k] == a1)) { clash = true; break; }
+                    }
+                    if (clash) break;
+                }
+                bm |= m;
+                wseqs[wn++] = seq;
+                if (a0 != UINT32_MAX) wids[nids++] = a0;
+                if (a1 != UINT32_MAX) wids[nids++] = a1;
+                seq++;
+            }
+            wave_fn(wseqs, wn, dctx, uarg);
         }
     }
 }
 
-/* Causal Wavefront Influence-Order Recomposition + Owner-Affinity L1d Routing:
- *   1. Core 0 classifies each 1024-event window in O(W) into exact causal depth levels
- *      (influence order) via an L1d-resident 32KB epoch-tagged 64B-cacheline table.
- *   2. Every event in level L is mathematically guaranteed conflict-free (even on 50%–100%
- *      cross-owner 2-object recurrent SNN edges!).
- *   3. Within each level L, events are binned by their home owner core (`oid0 >> owner_shift`)
- *      so neuron state stays permanently hot in that core's L1d/L2 across all levels
- *      (ZERO cross-core cacheline ping-pong, ZERO locks, ZERO CAS, ZERO squashes). */
-static void ood_disj_persistent_worker(uint32_t wid, uint32_t num_slots, void *vctx) {
+/* =========================================================================
+ * Clustered-EU Work-Stealing Macro-Wave Unified Big-OoO Engine
+ *   - ZERO static core/object pinning (any EU steals from any cluster queue!)
+ *   - ZERO global barriers (CDB-style atomic_fetch_sub wave wake!)
+ *   - ZERO 1T granularity fallback hack
+ *   - Front-End coalesces up to 4096 events into strictly disjoint Macro-Waves
+ *     sliced into 64-event soft-affinity Macro-Packets (zero intra-EU clash checks!).
+ *   - 4-buffer FIFO ring with 64-bit generation-stamped CAS prevents ABA races.
+ * ========================================================================= */
+
+static inline void ood_mw_activate_level_(ood_mw_ctx_t *mc, uint32_t bid, uint32_t lv) {
+    ood_mw_buf_t *b = &mc->bufs[bid];
+    uint32_t g = atomic_fetch_add_explicit(&mc->tok_gen, 1u, memory_order_relaxed) + 1u;
+    if (g == 0u || g == 0xFFFFFFFFu) {
+        g = 1u;
+        atomic_store_explicit(&mc->tok_gen, 1u, memory_order_relaxed);
+    }
+    uint32_t total_pkts = 0u;
+    const uint32_t nc = b->n_clusters;
+    for (uint32_t c = 0u; c < nc; c++) {
+        uint32_t s0 = b->slices[lv][c].s0;
+        uint32_t s1 = b->slices[lv][c].s1;
+        uint64_t init_cg = ((uint64_t)g << 32) | (uint64_t)s0;
+        atomic_store_explicit(&b->cur_gen[lv][c], init_cg, memory_order_relaxed);
+        if (s1 > s0) total_pkts += (s1 - s0 + OOD_MW_PKT_SIZE - 1u) / OOD_MW_PKT_SIZE;
+    }
+    atomic_store_explicit(&b->lv_rem[lv], total_pkts, memory_order_relaxed);
+    atomic_store_explicit(&mc->cur_wave, ood_mw_pack_tok_(g, bid, lv), memory_order_release);
+}
+
+static inline void ood_mw_try_kick_(ood_mw_ctx_t *mc) {
+    if (atomic_load_explicit(&mc->cur_wave, memory_order_acquire) == 0ULL) {
+        uint32_t eb = atomic_load_explicit(&mc->exec_bid, memory_order_acquire);
+        uint32_t exp = 1u;
+        if (atomic_compare_exchange_strong_explicit(
+                &mc->buf_state[eb], &exp, 2u,
+                memory_order_acq_rel, memory_order_acquire)) {
+            ood_mw_activate_level_(mc, eb, 0u);
+        }
+    }
+}
+
+static inline uint32_t ood_mw_coalesce_window_(ood_mw_ctx_t *mc, uint32_t bid, uint64_t c0,
+                                               uint16_t *obj_lv, uint32_t *epoch_io) {
+    ood_mw_buf_t *b = &mc->bufs[bid];
+    const uint32_t nc       = mc->n_clusters;
+    const uint32_t cl_mask  = mc->cl_mask;
+    const uint32_t cl_shift = mc->cl_shift;
+    const uint32_t sshift   = mc->soft_shift;
+
+    uint32_t ep = (*epoch_io) + 1u;
+    if (ep >= 0x7FFu || ep == 0u) {
+        memset(obj_lv, 0, OOD_DISJ_TBL_SIZE * sizeof(uint16_t));
+        ep = 1u;
+    }
+    *epoch_io = ep;
+    const uint16_t ep_tag = (uint16_t)(ep << 5);
+
+    uint32_t bin_cnt[OOD_DISJ_MAX_LV * OOD_MW_MAX_CLUSTERS];
+    memset(bin_cnt, 0, OOD_DISJ_MAX_LV * nc * sizeof(uint32_t));
+    uint8_t ev_bin[OOD_DISJ_WIN_SIZE];
+
+    uint64_t rem   = mc->total_ops - c0;
+    uint32_t max_w = (rem > OOD_DISJ_WIN_SIZE) ? OOD_DISJ_WIN_SIZE : (uint32_t)rem;
+    uint32_t wlen  = 0u;
+    uint32_t max_lv = 0u;
+
+    if (mc->key0_base) {
+        const uint8_t *p0 = mc->key0_base + c0 * mc->key_stride;
+        const uint8_t *p1 = mc->key1_base ? (mc->key1_base + c0 * mc->key_stride) : NULL;
+        const size_t   ks = mc->key_stride;
+        if (p1) {
+            for (; wlen < max_w; wlen++, p0 += ks, p1 += ks) {
+                uint32_t id0, id1;
+                memcpy(&id0, p0, sizeof(uint32_t));
+                memcpy(&id1, p1, sizeof(uint32_t));
+                uint32_t k0 = (id0 >> cl_shift) & OOD_DISJ_TBL_MASK;
+                uint16_t e0 = obj_lv[k0];
+                uint32_t lv = 0u;
+                if ((e0 & 0xFFE0u) == ep_tag) {
+                    lv = (e0 & 0x1Fu) + 1u;
+                }
+                if (id1 != UINT32_MAX) {
+                    uint32_t k1 = (id1 >> cl_shift) & OOD_DISJ_TBL_MASK;
+                    uint16_t e1 = obj_lv[k1];
+                    if ((e1 & 0xFFE0u) == ep_tag) {
+                        uint32_t l1 = (e1 & 0x1Fu) + 1u;
+                        if (l1 > lv) lv = l1;
+                    }
+                    uint32_t lv_cap = (wlen >= 2048u) ? 6u : OOD_DISJ_MAX_LV;
+                    if (lv >= lv_cap) break;
+                    uint16_t packed = (uint16_t)(ep_tag | lv);
+                    obj_lv[k0] = packed;
+                    obj_lv[k1] = packed;
+                } else {
+                    uint32_t lv_cap = (wlen >= 2048u) ? 6u : OOD_DISJ_MAX_LV;
+                    if (lv >= lv_cap) break;
+                    obj_lv[k0] = (uint16_t)(ep_tag | lv);
+                }
+                uint32_t ob = id0 >> sshift;
+                uint32_t cl = cl_mask ? (ob & cl_mask) : (ob % nc);
+                uint32_t bin = lv * nc + cl;
+                ev_bin[wlen] = (uint8_t)bin;
+                bin_cnt[bin]++;
+                if (lv > max_lv) max_lv = lv;
+            }
+        } else {
+            for (; wlen < max_w; wlen++, p0 += ks) {
+                uint32_t id0;
+                memcpy(&id0, p0, sizeof(uint32_t));
+                uint32_t k0 = (id0 >> cl_shift) & OOD_DISJ_TBL_MASK;
+                uint16_t e0 = obj_lv[k0];
+                uint32_t lv = 0u;
+                if ((e0 & 0xFFE0u) == ep_tag) {
+                    lv = (e0 & 0x1Fu) + 1u;
+                }
+                uint32_t lv_cap = (wlen >= 2048u) ? 6u : OOD_DISJ_MAX_LV;
+                if (lv >= lv_cap) break;
+                obj_lv[k0] = (uint16_t)(ep_tag | lv);
+                uint32_t ob = id0 >> sshift;
+                uint32_t cl = cl_mask ? (ob & cl_mask) : (ob % nc);
+                uint32_t bin = lv * nc + cl;
+                ev_bin[wlen] = (uint8_t)bin;
+                bin_cnt[bin]++;
+                if (lv > max_lv) max_lv = lv;
+            }
+        }
+    } else {
+        const ood_rob_decode_fn decode_fn = mc->decode_fn;
+        void *const uarg = mc->user_arg;
+        for (; wlen < max_w; wlen++) {
+            ood_rob_uop_t uop;
+            uop.n_objs  = 0u;
+            uop.n_addrs = 0u;
+            decode_fn(c0 + wlen, &uop, uarg);
+
+            uint32_t n_objs = uop.n_objs;
+            uint32_t lv = 0u;
+            uint32_t cl = cl_mask ? (wlen & cl_mask) : (wlen % nc);
+            uint32_t lv_cap = (wlen >= 2048u) ? 6u : OOD_DISJ_MAX_LV;
+
+            if (n_objs == 1u) {
+                uint32_t id0 = uop.obj_ids[0];
+                uint32_t k0 = (id0 >> cl_shift) & OOD_DISJ_TBL_MASK;
+                uint16_t e0 = obj_lv[k0];
+                if ((e0 & 0xFFE0u) == ep_tag) lv = (e0 & 0x1Fu) + 1u;
+                if (lv >= lv_cap) break;
+                obj_lv[k0] = (uint16_t)(ep_tag | lv);
+                uint32_t ob = id0 >> sshift;
+                cl = cl_mask ? (ob & cl_mask) : (ob % nc);
+            } else if (n_objs == 2u) {
+                uint32_t id0 = uop.obj_ids[0];
+                uint32_t id1 = uop.obj_ids[1];
+                uint32_t k0 = (id0 >> cl_shift) & OOD_DISJ_TBL_MASK;
+                uint32_t k1 = (id1 >> cl_shift) & OOD_DISJ_TBL_MASK;
+                uint16_t e0 = obj_lv[k0];
+                uint16_t e1 = obj_lv[k1];
+                if ((e0 & 0xFFE0u) == ep_tag) lv = (e0 & 0x1Fu) + 1u;
+                if ((e1 & 0xFFE0u) == ep_tag) {
+                    uint32_t l1 = (e1 & 0x1Fu) + 1u;
+                    if (l1 > lv) lv = l1;
+                }
+                if (lv >= lv_cap) break;
+                uint16_t packed = (uint16_t)(ep_tag | lv);
+                obj_lv[k0] = packed;
+                obj_lv[k1] = packed;
+                uint32_t ob = id0 >> sshift;
+                cl = cl_mask ? (ob & cl_mask) : (ob % nc);
+            } else if (n_objs > 2u) {
+                if (n_objs > OOD_TOM_MAX_OBJS) n_objs = OOD_TOM_MAX_OBJS;
+                uint32_t keys[OOD_TOM_MAX_OBJS];
+                for (uint32_t k = 0u; k < n_objs; k++) {
+                    keys[k] = (uop.obj_ids[k] >> cl_shift) & OOD_DISJ_TBL_MASK;
+                    uint16_t ent = obj_lv[keys[k]];
+                    if ((ent & 0xFFE0u) == ep_tag) {
+                        uint32_t nxt = (ent & 0x1Fu) + 1u;
+                        if (nxt > lv) lv = nxt;
+                    }
+                }
+                if (lv >= lv_cap) break;
+                uint16_t packed = (uint16_t)(ep_tag | lv);
+                for (uint32_t k = 0u; k < n_objs; k++) obj_lv[keys[k]] = packed;
+                uint32_t ob = uop.obj_ids[0] >> sshift;
+                cl = cl_mask ? (ob & cl_mask) : (ob % nc);
+            }
+            uint32_t bin = lv * nc + cl;
+            ev_bin[wlen] = (uint8_t)bin;
+            bin_cnt[bin]++;
+            if (lv > max_lv) max_lv = lv;
+        }
+    }
+
+    uint32_t n_lvs = max_lv + 1u;
+    uint32_t pos[OOD_DISJ_MAX_LV * OOD_MW_MAX_CLUSTERS];
+    uint32_t acc = 0u;
+    for (uint32_t L = 0u; L < n_lvs; L++) {
+        for (uint32_t c = 0u; c < nc; c++) {
+            uint32_t bin = L * nc + c;
+            b->slices[L][c].s0 = acc;
+            pos[bin] = acc;
+            acc += bin_cnt[bin];
+            b->slices[L][c].s1 = acc;
+        }
+    }
+    for (uint32_t i = 0u; i < wlen; i++) {
+        b->ord[pos[ev_bin[i]]++] = (uint16_t)i;
+    }
+    b->c0         = c0;
+    b->wlen       = wlen;
+    b->n_lvs      = n_lvs;
+    b->n_clusters = nc;
+    return wlen;
+}
+
+static inline bool ood_mw_try_exec_pkt_(ood_mw_ctx_t *mc, uint32_t wid, ood_rob_ctx_t *dctx) {
+    uint64_t tok = atomic_load_explicit(&mc->cur_wave, memory_order_acquire);
+    if (tok == 0ULL) return false;
+    uint32_t gen = (uint32_t)(tok >> 32);
+    uint32_t bid = (uint32_t)((tok >> 16) & 0xFFFFu);
+    uint32_t lv  = (uint32_t)(tok & 0xFFFFu);
+    ood_mw_buf_t *b = &mc->bufs[bid];
+    const uint32_t nc = mc->n_clusters;
+    const uint32_t start_c = mc->cl_mask ? (wid & mc->cl_mask) : (wid % nc);
+
+    /* Soft-affinity first, immediate work-stealing across all clusters when empty */
+    uint32_t a = 0u, e_end = 0u;
+    bool got = false;
+    for (uint32_t k = 0u; k < nc; k++) {
+        uint32_t c = start_c + k;
+        if (c >= nc) c -= nc;
+        uint64_t cg = atomic_load_explicit(&b->cur_gen[lv][c], memory_order_acquire);
+        for (;;) {
+            if ((uint32_t)(cg >> 32) != gen) break;
+            uint32_t cur = (uint32_t)cg;
+            uint32_t s1  = b->slices[lv][c].s1;
+            if (cur >= s1) break;
+            uint32_t nxt = cur + OOD_MW_PKT_SIZE;
+            if (nxt > s1) nxt = s1;
+            uint64_t desired = ((uint64_t)gen << 32) | (uint64_t)nxt;
+            if (atomic_compare_exchange_weak_explicit(
+                    &b->cur_gen[lv][c], &cg, desired,
+                    memory_order_acq_rel, memory_order_acquire)) {
+                a = cur;
+                e_end = nxt;
+                got = true;
+                break;
+            }
+        }
+        if (got) break;
+    }
+    if (!got) return false;
+
+    const uint64_t win_c0 = b->c0;
+    const uint16_t *ord   = b->ord;
+    void *const uarg      = mc->user_arg;
+
+    if (mc->wave_fn) {
+        /* 100% disjoint Macro-Wave guarantee -> ZERO conflict checking inside EU! */
+        const ood_rob_wave_fn wave_fn = mc->wave_fn;
+        uint32_t i = a;
+        for (; i + 8u <= e_end; i += 8u) {
+            uint64_t wseqs[8];
+            wseqs[0] = win_c0 + (uint64_t)ord[i + 0u];
+            wseqs[1] = win_c0 + (uint64_t)ord[i + 1u];
+            wseqs[2] = win_c0 + (uint64_t)ord[i + 2u];
+            wseqs[3] = win_c0 + (uint64_t)ord[i + 3u];
+            wseqs[4] = win_c0 + (uint64_t)ord[i + 4u];
+            wseqs[5] = win_c0 + (uint64_t)ord[i + 5u];
+            wseqs[6] = win_c0 + (uint64_t)ord[i + 6u];
+            wseqs[7] = win_c0 + (uint64_t)ord[i + 7u];
+            wave_fn(wseqs, 8u, dctx, uarg);
+        }
+        if (i < e_end) {
+            uint64_t wseqs[8];
+            uint32_t rem = e_end - i;
+            for (uint32_t j = 0u; j < rem; j++) {
+                wseqs[j] = win_c0 + (uint64_t)ord[i + j];
+            }
+            wave_fn(wseqs, rem, dctx, uarg);
+        }
+    } else {
+        const ood_rob_op_fn op_fn = mc->op_fn;
+        for (uint32_t i = a; i < e_end; i++) {
+            op_fn(win_c0 + (uint64_t)ord[i], dctx, uarg);
+        }
+    }
+
+    /* Non-blocking CDB-style wake: last EU finishing this wave wakes next wave / window */
+    if (atomic_fetch_sub_explicit(&b->lv_rem[lv], 1u, memory_order_acq_rel) == 1u) {
+        for (uint32_t c = 0u; c < nc; c++) {
+            atomic_store_explicit(&b->cur_gen[lv][c], ~0ULL, memory_order_relaxed);
+        }
+        uint32_t nxt = lv + 1u;
+        if (nxt < b->n_lvs) {
+            ood_mw_activate_level_(mc, bid, nxt);
+        } else {
+            uint32_t nxt_bid = (bid + 1u) & OOD_MW_BUF_MASK;
+            atomic_store_explicit(&mc->cur_wave, 0ULL, memory_order_release);
+            atomic_store_explicit(&mc->exec_bid, nxt_bid, memory_order_release);
+            atomic_store_explicit(&mc->buf_state[bid], 0u, memory_order_release);
+            uint32_t exp = 1u;
+            if (atomic_compare_exchange_strong_explicit(
+                    &mc->buf_state[nxt_bid], &exp, 2u,
+                    memory_order_acq_rel, memory_order_acquire)) {
+                ood_mw_activate_level_(mc, nxt_bid, 0u);
+            }
+        }
+    }
+    return true;
+}
+
+static void ood_mw_persistent_worker(uint32_t wid, uint32_t num_slots, void *vctx) {
     (void)num_slots;
-    ood_disj_ctx_t *dc = (ood_disj_ctx_t *)vctx;
+    ood_mw_ctx_t *mc = (ood_mw_ctx_t *)vctx;
     ood_rob_ctx_t dctx = {
-        .rob = dc->rob, .wbuf = NULL, .pkt = NULL,
+        .rob = mc->rob, .wbuf = NULL, .pkt = NULL,
         .epoch_base = 0, .prod_ver = 0, .gen = 0,
         .tom_ctx = NULL, .tom_seq = 0,
         .tom_stk = NULL, .tom_top = NULL, .tom_wid = wid, .tom_depth = 0
     };
 
-    const uint32_t nt          = dc->nt;
-    const uint32_t nt_mask     = dc->nt_mask;
-    const uint32_t cl_shift    = dc->cl_shift;
-    const uint32_t owner_shift = dc->owner_shift;
-    const bool     owner_bins  = dc->use_owner_bins;
-    const uint64_t total       = dc->total_ops;
-    const ood_rob_decode_fn decode_fn = dc->decode_fn;
-    const ood_rob_op_fn     op_fn     = dc->op_fn;
-    const ood_rob_wave_fn   wave_fn   = dc->wave_fn;
-    void *const uarg                  = dc->user_arg;
-    ood_disj_causal_state_t *cs       = dc->cstate;
+    if (wid == 0u) {
+        /* EU0: Pipelined Front-End Coalescer + Opportunistic Execution Unit */
+        _Alignas(64) uint16_t obj_lv[OOD_DISJ_TBL_SIZE];
+        memset(obj_lv, 0, sizeof(obj_lv));
+        uint32_t epoch = 0u;
+        uint64_t c0 = 0u;
+        uint32_t prod_bid = 0u;
 
-    uint32_t local_sense = 0u;
-    uint64_t c0 = 0u;
-    const uint32_t par_thresh = nt * 16u;
-    const uint32_t bins_per_lv = owner_bins ? nt : 1u;
-
-    for (;;) {
-        if (wid == 0u) {
-            if (c0 >= total) {
-                dc->cur_wlen       = 0u;
-                dc->cur_par_lv_end = 0u;
+        while (c0 < mc->total_ops) {
+            uint32_t next_prod = (prod_bid + 1u) & OOD_MW_BUF_MASK;
+            if (atomic_load_explicit(&mc->buf_state[prod_bid], memory_order_acquire) == 0u &&
+                atomic_load_explicit(&mc->buf_state[next_prod], memory_order_acquire) == 0u) {
+                uint32_t wl = ood_mw_coalesce_window_(mc, prod_bid, c0, obj_lv, &epoch);
+                c0 += wl;
+                atomic_store_explicit(&mc->buf_state[prod_bid], 1u, memory_order_seq_cst);
+                ood_mw_try_kick_(mc);
+                prod_bid = next_prod;
             } else {
-                uint32_t ep = cs->epoch + 1u;
-                if (ep >= 0xFFFFu || ep == 0u) {
-                    memset(cs->obj_lv, 0, sizeof(cs->obj_lv));
-                    ep = 1u;
+                if (!ood_mw_try_exec_pkt_(mc, 0u, &dctx)) {
+                    ood_mw_try_kick_(mc);
+                    ood_tom_pause_();
                 }
-                cs->epoch = ep;
-                const uint32_t ep_tag = ep << 16;
-
-                uint32_t lvl_cnt[OOD_DISJ_MAX_LV];
-                uint32_t bin_cnt[OOD_DISJ_MAX_BINS];
-                memset(lvl_cnt, 0, sizeof(lvl_cnt));
-                memset(bin_cnt, 0, sizeof(uint32_t) * (OOD_DISJ_MAX_LV * bins_per_lv));
-
-                uint64_t rem = total - c0;
-                uint32_t max_w = (rem > OOD_DISJ_WIN_SIZE) ? OOD_DISJ_WIN_SIZE : (uint32_t)rem;
-                uint32_t wlen = 0u;
-                uint32_t max_lv = 0u;
-                uint32_t *obj_lv = cs->obj_lv;
-                uint16_t *ev_bin = cs->ev_bin;
-
-                if (dc->key0_base) {
-                    const uint8_t *p0 = dc->key0_base + c0 * dc->key_stride;
-                    const uint8_t *p1 = dc->key1_base ? (dc->key1_base + c0 * dc->key_stride) : NULL;
-                    const size_t   ks = dc->key_stride;
-                    for (; wlen < max_w; wlen++, p0 += ks) {
-                        uint32_t id0;
-                        memcpy(&id0, p0, sizeof(uint32_t));
-                        uint32_t lv = 0u;
-                        uint32_t owner = 0u;
-                        if (owner_bins) {
-                            uint32_t ob = id0 >> owner_shift;
-                            owner = nt_mask ? (ob & nt_mask) : (ob % nt);
-                        }
-                        uint32_t k0 = (id0 >> cl_shift) & OOD_DISJ_TBL_MASK;
-                        uint32_t e0 = obj_lv[k0];
-                        if ((e0 & 0xFFFF0000u) == ep_tag) {
-                            uint32_t p0_lv = e0 & 0xFFu;
-                            uint32_t o0    = (e0 >> 8) & 0xFFu;
-                            lv = (owner_bins && o0 == owner) ? p0_lv : (p0_lv + 1u);
-                        }
-                        if (p1) {
-                            uint32_t id1;
-                            memcpy(&id1, p1, sizeof(uint32_t));
-                            p1 += ks;
-                            uint32_t k1 = (id1 >> cl_shift) & OOD_DISJ_TBL_MASK;
-                            uint32_t e1 = obj_lv[k1];
-                            if ((e1 & 0xFFFF0000u) == ep_tag) {
-                                uint32_t p1_lv = e1 & 0xFFu;
-                                uint32_t o1    = (e1 >> 8) & 0xFFu;
-                                uint32_t lv1   = (owner_bins && o1 == owner) ? p1_lv : (p1_lv + 1u);
-                                if (lv1 > lv) lv = lv1;
-                            }
-                            if (lv >= OOD_DISJ_MAX_LV) break;
-                            uint32_t packed = ep_tag | (owner << 8) | lv;
-                            obj_lv[k0] = packed;
-                            obj_lv[k1] = packed;
-                        } else {
-                            if (lv >= OOD_DISJ_MAX_LV) break;
-                            obj_lv[k0] = ep_tag | (owner << 8) | lv;
-                        }
-                        uint32_t b = lv * bins_per_lv + owner;
-                        ev_bin[wlen] = (uint16_t)b;
-                        lvl_cnt[lv]++;
-                        bin_cnt[b]++;
-                        if (lv > max_lv) max_lv = lv;
-                    }
-                } else for (; wlen < max_w; wlen++) {
-                    ood_rob_uop_t uop;
-                    uop.n_objs  = 0u;
-                    uop.n_addrs = 0u;
-                    decode_fn(c0 + wlen, &uop, uarg);
-
-                    /* Cross-Core Causal Epoch Recomposition:
-                     * obj_lv[key] packs: [31:16]=win_epoch | [15:8]=last_owner | [7:0]=last_ep.
-                     * Same-owner dependencies NEVER bump the cross-core epoch (0 barriers!),
-                     * because each owner executes its own epoch bucket in strict seq order. */
-                    uint32_t n_objs = uop.n_objs;
-                    uint32_t lv = 0u;
-                    uint32_t owner = 0u;
-                    if (n_objs == 1u) {
-                        uint32_t id0 = uop.obj_ids[0];
-                        uint32_t k0 = (id0 >> cl_shift) & OOD_DISJ_TBL_MASK;
-                        if (owner_bins) {
-                            uint32_t ob = id0 >> owner_shift;
-                            owner = nt_mask ? (ob & nt_mask) : (ob % nt);
-                        }
-                        uint32_t ent = obj_lv[k0];
-                        if ((ent & 0xFFFF0000u) == ep_tag) {
-                            uint32_t prev_lv = ent & 0xFFu;
-                            uint32_t prev_ow = (ent >> 8) & 0xFFu;
-                            lv = (owner_bins && prev_ow == owner) ? prev_lv : (prev_lv + 1u);
-                        }
-                        if (lv >= OOD_DISJ_MAX_LV) break;
-                        obj_lv[k0] = ep_tag | (owner << 8) | lv;
-                    } else if (n_objs == 2u) {
-                        uint32_t id0 = uop.obj_ids[0];
-                        uint32_t id1 = uop.obj_ids[1];
-                        uint32_t k0 = (id0 >> cl_shift) & OOD_DISJ_TBL_MASK;
-                        uint32_t k1 = (id1 >> cl_shift) & OOD_DISJ_TBL_MASK;
-                        if (owner_bins) {
-                            uint32_t ob = id0 >> owner_shift;
-                            owner = nt_mask ? (ob & nt_mask) : (ob % nt);
-                        }
-                        uint32_t e0 = obj_lv[k0];
-                        uint32_t e1 = obj_lv[k1];
-                        if ((e0 & 0xFFFF0000u) == ep_tag) {
-                            uint32_t p0 = e0 & 0xFFu;
-                            uint32_t o0 = (e0 >> 8) & 0xFFu;
-                            lv = (owner_bins && o0 == owner) ? p0 : (p0 + 1u);
-                        }
-                        if ((e1 & 0xFFFF0000u) == ep_tag) {
-                            uint32_t p1 = e1 & 0xFFu;
-                            uint32_t o1 = (e1 >> 8) & 0xFFu;
-                            uint32_t lv1 = (owner_bins && o1 == owner) ? p1 : (p1 + 1u);
-                            if (lv1 > lv) lv = lv1;
-                        }
-                        if (lv >= OOD_DISJ_MAX_LV) break;
-                        uint32_t packed = ep_tag | (owner << 8) | lv;
-                        obj_lv[k0] = packed;
-                        obj_lv[k1] = packed;
-                    } else if (n_objs > 2u) {
-                        if (n_objs > OOD_TOM_MAX_OBJS) n_objs = OOD_TOM_MAX_OBJS;
-                        if (owner_bins) {
-                            uint32_t ob = uop.obj_ids[0] >> owner_shift;
-                            owner = nt_mask ? (ob & nt_mask) : (ob % nt);
-                        }
-                        uint32_t keys[OOD_TOM_MAX_OBJS];
-                        for (uint32_t k = 0u; k < n_objs; k++) {
-                            keys[k] = (uop.obj_ids[k] >> cl_shift) & OOD_DISJ_TBL_MASK;
-                            uint32_t ent = obj_lv[keys[k]];
-                            if ((ent & 0xFFFF0000u) == ep_tag) {
-                                uint32_t plv = ent & 0xFFu;
-                                uint32_t pow = (ent >> 8) & 0xFFu;
-                                uint32_t nxt = (owner_bins && pow == owner) ? plv : (plv + 1u);
-                                if (nxt > lv) lv = nxt;
-                            }
-                        }
-                        if (lv >= OOD_DISJ_MAX_LV) break;
-                        uint32_t packed = ep_tag | (owner << 8) | lv;
-                        for (uint32_t k = 0u; k < n_objs; k++) {
-                            obj_lv[keys[k]] = packed;
-                        }
-                    } else if (owner_bins) {
-                        owner = nt_mask ? (wlen & nt_mask) : (wlen % nt);
-                    }
-
-                    uint32_t b = lv * bins_per_lv + owner;
-                    ev_bin[wlen] = (uint16_t)b;
-                    if (wave_fn) {
-                        cs->ev_id0[wlen] = (n_objs >= 1u) ? uop.obj_ids[0] : UINT32_MAX;
-                        cs->ev_id1[wlen] = (n_objs >= 2u) ? uop.obj_ids[1] : UINT32_MAX;
-                    }
-                    lvl_cnt[lv]++;
-                    bin_cnt[b]++;
-                    if (lv > max_lv) max_lv = lv;
-                }
-
-                /* Counting-sort into influence-order + owner-affinity flat array */
-                uint32_t pos[OOD_DISJ_MAX_BINS];
-                uint32_t nbins = (max_lv + 1u) * bins_per_lv;
-                uint32_t acc = 0u;
-                for (uint32_t b = 0u; b < nbins; b++) {
-                    cs->bin_off[b] = acc;
-                    pos[b] = acc;
-                    acc += bin_cnt[b];
-                }
-                cs->bin_off[nbins] = acc;
-
-                uint64_t *oseqs = cs->ordered_seqs;
-                if (wave_fn && dc->key0_base) {
-                    uint32_t *oid0 = cs->ordered_id0;
-                    uint32_t *oid1 = cs->ordered_id1;
-                    const uint8_t *p0 = dc->key0_base + c0 * dc->key_stride;
-                    const uint8_t *p1 = dc->key1_base ? (dc->key1_base + c0 * dc->key_stride) : NULL;
-                    const size_t   ks = dc->key_stride;
-                    if (p1) {
-                        for (uint32_t i = 0u; i < wlen; i++, p0 += ks, p1 += ks) {
-                            uint32_t dst_p = pos[ev_bin[i]]++;
-                            uint32_t v0, v1;
-                            memcpy(&v0, p0, sizeof(uint32_t));
-                            memcpy(&v1, p1, sizeof(uint32_t));
-                            oseqs[dst_p] = c0 + i;
-                            oid0[dst_p]  = v0;
-                            oid1[dst_p]  = v1;
-                        }
-                    } else {
-                        for (uint32_t i = 0u; i < wlen; i++, p0 += ks) {
-                            uint32_t dst_p = pos[ev_bin[i]]++;
-                            uint32_t v0;
-                            memcpy(&v0, p0, sizeof(uint32_t));
-                            oseqs[dst_p] = c0 + i;
-                            oid0[dst_p]  = v0;
-                            oid1[dst_p]  = UINT32_MAX;
-                        }
-                    }
-                } else if (wave_fn) {
-                    uint32_t *oid0 = cs->ordered_id0;
-                    uint32_t *oid1 = cs->ordered_id1;
-                    for (uint32_t i = 0u; i < wlen; i++) {
-                        uint32_t dst_p = pos[ev_bin[i]]++;
-                        oseqs[dst_p] = c0 + i;
-                        oid0[dst_p]  = cs->ev_id0[i];
-                        oid1[dst_p]  = cs->ev_id1[i];
-                    }
-                } else {
-                    for (uint32_t i = 0u; i < wlen; i++) {
-                        uint32_t b = ev_bin[i];
-                        oseqs[pos[b]++] = c0 + i;
-                    }
-                }
-
-                uint32_t par_end = 0u;
-                while (par_end <= max_lv && lvl_cnt[par_end] >= par_thresh) {
-                    par_end++;
-                }
-
-                dc->cur_wlen       = wlen;
-                dc->cur_par_lv_end = par_end;
-                c0 += wlen;
             }
         }
-
-        ood_disj_barrier_(dc, nt, &local_sense);
-
-        const uint32_t wlen = dc->cur_wlen;
-        if (wlen == 0u) break;
-
-        const uint32_t par_end = dc->cur_par_lv_end;
-        const uint64_t *oseqs  = cs->ordered_seqs;
-        const uint32_t *boff   = cs->bin_off;
-
-        const uint32_t *oid0 = cs->ordered_id0;
-        const uint32_t *oid1 = cs->ordered_id1;
-
-        for (uint32_t L = 0u; L < par_end; L++) {
-            uint32_t s0, s1;
-            if (owner_bins) {
-                uint32_t b = L * nt + wid;
-                s0 = boff[b];
-                s1 = boff[b + 1u];
-            } else {
-                uint32_t b0  = boff[L];
-                uint32_t b1  = boff[L + 1u];
-                uint32_t cnt = b1 - b0;
-                uint32_t q   = cnt / nt;
-                uint32_t r   = cnt % nt;
-                s0 = b0 + wid * q + (wid < r ? wid : r);
-                s1 = s0 + q + (wid < r ? 1u : 0u);
-            }
-            if (wave_fn) {
-                uint32_t i = s0;
-                while (i < s1) {
-                    uint64_t wseqs[OOD_TOM_WAVE_MAX];
-                    uint32_t wids[OOD_TOM_WAVE_MAX * 2u];
-                    uint32_t wn = 0u, nids = 0u;
-                    while (i < s1 && wn < OOD_TOM_WAVE_MAX) {
-                        uint32_t a0 = oid0[i], a1 = oid1[i];
-                        bool clash = false;
-                        if (a0 != UINT32_MAX) {
-                            for (uint32_t k = 0u; k < nids; k++) {
-                                if (wids[k] == a0) { clash = true; break; }
-                            }
-                        }
-                        if (!clash && a1 != UINT32_MAX) {
-                            for (uint32_t k = 0u; k < nids; k++) {
-                                if (wids[k] == a1) { clash = true; break; }
-                            }
-                        }
-                        if (clash) break;
-                        wseqs[wn++] = oseqs[i++];
-                        if (a0 != UINT32_MAX) wids[nids++] = a0;
-                        if (a1 != UINT32_MAX) wids[nids++] = a1;
-                    }
-                    wave_fn(wseqs, wn, &dctx, uarg);
-                }
-            } else {
-                for (uint32_t i = s0; i < s1; i++) {
-                    op_fn(oseqs[i], &dctx, uarg);
+        /* All windows coalesced: EU0 joins execution pool until all buffers retire */
+        for (;;) {
+            bool any = false;
+            for (uint32_t b = 0u; b < OOD_MW_NBUFS; b++) {
+                if (atomic_load_explicit(&mc->buf_state[b], memory_order_acquire) != 0u) {
+                    any = true; break;
                 }
             }
-            ood_disj_barrier_(dc, nt, &local_sense);
+            if (!any) break;
+            if (!ood_mw_try_exec_pkt_(mc, 0u, &dctx)) {
+                ood_mw_try_kick_(mc);
+                ood_tom_pause_();
+            }
         }
-
-        if (wid == 0u) {
-            uint32_t tail_s = boff[par_end * bins_per_lv];
-            if (wave_fn) {
-                for (uint32_t i = tail_s; i < wlen; i++) {
-                    uint64_t s = oseqs[i];
-                    wave_fn(&s, 1u, &dctx, uarg);
-                }
+        atomic_store_explicit(&mc->done, 1u, memory_order_release);
+    } else {
+        uint32_t spins = 0u;
+        const uint32_t slim = mc->spin_limit;
+        while (!atomic_load_explicit(&mc->done, memory_order_acquire)) {
+            if (ood_mw_try_exec_pkt_(mc, wid, &dctx)) {
+                spins = 0u;
             } else {
-                for (uint32_t i = tail_s; i < wlen; i++) {
-                    op_fn(oseqs[i], &dctx, uarg);
-                }
+                if (++spins < slim) ood_tom_pause_();
+                else { sched_yield(); spins = 0u; }
             }
         }
     }
+}
+
+static inline uint32_t ood_disj_avail_cpus_(void) {
+    long hw = sysconf(_SC_NPROCESSORS_ONLN);
+    uint32_t n = (hw > 0) ? (uint32_t)hw : 1u;
+#if defined(__linux__) && defined(CPU_COUNT)
+    cpu_set_t cs;
+    CPU_ZERO(&cs);
+    if (sched_getaffinity(0, sizeof(cs), &cs) == 0) {
+        int cnt = CPU_COUNT(&cs);
+        if (cnt > 0 && (uint32_t)cnt < n) n = (uint32_t)cnt;
+    }
+#endif
+    return n;
 }
 
 static inline void ood_disj_run_common_(ood_cpu_pool_t *pool, ood_rob_t *rob,
@@ -2231,8 +2376,18 @@ static inline void ood_disj_run_common_(ood_cpu_pool_t *pool, ood_rob_t *rob,
         .tom_stk = NULL, .tom_top = NULL, .tom_wid = 0, .tom_depth = 0
     };
     uint32_t nt = pool ? ood_cpu_num_threads(pool) : 1u;
-    if (nt <= 1u || (!decode_fn && (!key0_base || key_stride < sizeof(uint32_t))) || total_ops < 16u) {
-        if (wave_fn) { for (uint64_t seq = 0; seq < total_ops; seq++) wave_fn(&seq, 1u, &dctx, user_arg); } else { for (uint64_t seq = 0; seq < total_ops; seq++) op_fn(seq, &dctx, user_arg); }
+    uint32_t avail_cpus = ood_disj_avail_cpus_();
+
+    if (nt <= 1u || avail_cpus <= 1u ||
+        (!decode_fn && (!key0_base || key_stride < sizeof(uint32_t))) ||
+        total_ops < 1024u) {
+        if (wave_fn) {
+            ood_disj_exec_1t_wave_(0u, total_ops, decode_fn,
+                                   (const uint8_t *)key0_base, (const uint8_t *)key1_base,
+                                   key_stride, wave_fn, &dctx, user_arg);
+        } else {
+            for (uint64_t seq = 0; seq < total_ops; seq++) op_fn(seq, &dctx, user_arg);
+        }
         if (out_stats) {
             out_stats->total_ops          = total_ops;
             out_stats->committed_spec     = total_ops;
@@ -2243,92 +2398,58 @@ static inline void ood_disj_run_common_(ood_cpu_pool_t *pool, ood_rob_t *rob,
         return;
     }
 
-    typedef struct {
-        _Atomic int              in_use;
-        ood_disj_ctx_t          *dc;
-        ood_disj_causal_state_t *cstate;
-    } ood_disj_cache_t;
-    static ood_disj_cache_t s_disj_cache = { 0, NULL, NULL };
-
-    int expected_free = 0;
-    bool using_cache = atomic_compare_exchange_strong_explicit(
-        &s_disj_cache.in_use, &expected_free, 1,
-        memory_order_acquire, memory_order_relaxed);
-
-    size_t dc_bytes = (sizeof(ood_disj_ctx_t) + 63u) & ~(size_t)63u;
-    size_t cs_bytes = (sizeof(ood_disj_causal_state_t) + 63u) & ~(size_t)63u;
-    ood_disj_ctx_t *dc = NULL;
-    ood_disj_causal_state_t *cstate = NULL;
-
-    if (using_cache) {
-        if (!s_disj_cache.dc) {
-            s_disj_cache.dc = (ood_disj_ctx_t *)aligned_alloc(64, dc_bytes);
-        }
-        if (!s_disj_cache.cstate) {
-            s_disj_cache.cstate = (ood_disj_causal_state_t *)aligned_alloc(64, cs_bytes);
-            if (s_disj_cache.cstate) {
-                memset(s_disj_cache.cstate, 0, cs_bytes);
-            }
-        }
-        dc     = s_disj_cache.dc;
-        cstate = s_disj_cache.cstate;
-        if (!dc || !cstate) {
-            atomic_store_explicit(&s_disj_cache.in_use, 0, memory_order_release);
-            using_cache = false;
-        }
-    }
-
-    if (!using_cache) {
-        dc     = (ood_disj_ctx_t *)aligned_alloc(64, dc_bytes);
-        cstate = (ood_disj_causal_state_t *)aligned_alloc(64, cs_bytes);
-        if (!dc || !cstate) {
-            free(dc);
-            free(cstate);
-            if (wave_fn) { for (uint64_t seq = 0; seq < total_ops; seq++) wave_fn(&seq, 1u, &dctx, user_arg); } else { for (uint64_t seq = 0; seq < total_ops; seq++) op_fn(seq, &dctx, user_arg); }
-            if (out_stats) {
-                out_stats->total_ops          = total_ops;
-                out_stats->committed_spec     = total_ops;
-                out_stats->squashes           = 0;
-                out_stats->squash_rate        = 0.0;
-                out_stats->bypassed_to_direct = 1;
-            }
-            return;
-        }
-        memset(cstate, 0, cs_bytes);
-    }
-
-    /* Compute 64B cacheline shift to eliminate cross-core false sharing on sub-64B structs */
     uint32_t cl_shift = 0u;
     if (rob && rob->obj_stride > 0u && rob->obj_stride < 64u) {
         uint32_t cl_objs = (uint32_t)((64u + rob->obj_stride - 1u) / rob->obj_stride);
         while ((1u << cl_shift) < cl_objs && cl_shift < 6u) cl_shift++;
     }
 
-    long hw_cpus = sysconf(_SC_NPROCESSORS_ONLN);
-    uint32_t spin_lim = (hw_cpus > 0 && nt > (uint32_t)hw_cpus) ? 32u : 4096u;
+    void *raw = malloc(sizeof(ood_mw_ctx_t) + 64u);
+    if (!raw) {
+        if (wave_fn) {
+            ood_disj_exec_1t_wave_(0u, total_ops, decode_fn,
+                                   (const uint8_t *)key0_base, (const uint8_t *)key1_base,
+                                   key_stride, wave_fn, &dctx, user_arg);
+        } else {
+            for (uint64_t seq = 0; seq < total_ops; seq++) op_fn(seq, &dctx, user_arg);
+        }
+        return;
+    }
+    uintptr_t aligned = ((uintptr_t)raw + 63u) & ~(uintptr_t)63u;
+    ood_mw_ctx_t *mc = (ood_mw_ctx_t *)aligned;
 
-    dc->rob            = rob;
-    dc->total_ops      = total_ops;
-    dc->decode_fn      = decode_fn;
-    dc->key0_base      = (const uint8_t *)key0_base;
-    dc->key1_base      = (const uint8_t *)key1_base;
-    dc->key_stride     = key_stride;
-    dc->op_fn          = op_fn;
-    dc->wave_fn        = wave_fn;
-    dc->user_arg       = user_arg;
-    dc->cstate         = cstate;
-    dc->nt             = nt;
-    dc->nt_mask        = ((nt & (nt - 1u)) == 0u) ? (nt - 1u) : 0u;
-    dc->cl_shift       = cl_shift;
-    dc->owner_shift    = (block_shift >= cl_shift) ? block_shift : cl_shift;
-    dc->spin_limit     = spin_lim;
-    dc->use_owner_bins = (nt <= (OOD_DISJ_MAX_BINS / OOD_DISJ_MAX_LV));
-    dc->cur_wlen       = 0u;
-    dc->cur_par_lv_end = 0u;
-    atomic_store_explicit(&dc->bar_arrived, 0u, memory_order_relaxed);
-    atomic_store_explicit(&dc->bar_sense,   0u, memory_order_relaxed);
+    uint32_t nc = (nt > OOD_MW_MAX_CLUSTERS) ? OOD_MW_MAX_CLUSTERS : nt;
+    mc->rob        = rob;
+    mc->total_ops  = total_ops;
+    mc->decode_fn  = decode_fn;
+    mc->key0_base  = (const uint8_t *)key0_base;
+    mc->key1_base  = (const uint8_t *)key1_base;
+    mc->key_stride = key_stride;
+    mc->op_fn      = op_fn;
+    mc->wave_fn    = wave_fn;
+    mc->user_arg   = user_arg;
+    mc->nt         = nt;
+    mc->n_clusters = nc;
+    mc->cl_mask    = ((nc & (nc - 1u)) == 0u) ? (nc - 1u) : 0u;
+    mc->cl_shift   = cl_shift;
+    mc->soft_shift = (block_shift >= cl_shift) ? block_shift : cl_shift;
+    mc->spin_limit = (nt > avail_cpus) ? 32u : 1024u;
 
-    ood_cpu_launch_persistent(pool, ood_disj_persistent_worker, dc);
+    atomic_store_explicit(&mc->cur_wave, 0ULL, memory_order_relaxed);
+    atomic_store_explicit(&mc->tok_gen,  0u,   memory_order_relaxed);
+    atomic_store_explicit(&mc->exec_bid, 0u,   memory_order_relaxed);
+    atomic_store_explicit(&mc->done,     0u,   memory_order_relaxed);
+    for (uint32_t b = 0u; b < OOD_MW_NBUFS; b++) {
+        atomic_store_explicit(&mc->buf_state[b], 0u, memory_order_relaxed);
+        for (uint32_t L = 0u; L < OOD_DISJ_MAX_LV; L++) {
+            for (uint32_t c = 0u; c < nc; c++) {
+                atomic_store_explicit(&mc->bufs[b].cur_gen[L][c], ~0ULL, memory_order_relaxed);
+            }
+        }
+    }
+
+    ood_cpu_launch_persistent(pool, ood_mw_persistent_worker, mc);
+    free(raw);
 
     if (out_stats) {
         out_stats->total_ops          = total_ops;
@@ -2336,13 +2457,6 @@ static inline void ood_disj_run_common_(ood_cpu_pool_t *pool, ood_rob_t *rob,
         out_stats->squashes           = 0;
         out_stats->squash_rate        = 0.0;
         out_stats->bypassed_to_direct = 0;
-    }
-
-    if (using_cache) {
-        atomic_store_explicit(&s_disj_cache.in_use, 0, memory_order_release);
-    } else {
-        free(cstate);
-        free(dc);
     }
 }
 
@@ -2356,42 +2470,37 @@ static inline void ood_rob_execute_disjoint_ex(ood_cpu_pool_t *pool, ood_rob_t *
 /* Causal Epoch Recomposition + In-Core 8-Wide Super-SIMD Wave (Multi-Object / Recurrent SNN):
  * Reorders multi-object causal events into cross-core causal epochs (zero intra-core barriers)
  * and packs up to 8 mutually disjoint events per core into a single conflict-free SIMD wave! */
+/* Partition object ID space into nt contiguous spatial blocks so nearby objects
+ * remain on the same home core (minimizing cross-core causal epochs & MESI bounces). */
+static inline uint32_t ood_disj_auto_shift_(const ood_rob_t *rob, uint32_t nt) {
+    uint32_t shift = 0u;
+    if (rob && nt > 1u && rob->num_objects > nt) {
+        uint32_t target = rob->num_objects / nt;
+        while ((1u << (shift + 1u)) <= target && shift < 24u) shift++;
+        uint32_t cl_objs = (rob->obj_stride > 0u && rob->obj_stride < 64u)
+                               ? (uint32_t)((64u + rob->obj_stride - 1u) / rob->obj_stride) : 1u;
+        while ((1u << shift) < cl_objs && (rob->num_objects >> (shift + 1u)) >= nt && shift < 24u) {
+            shift++;
+        }
+    }
+    return shift;
+}
+
+/* Causal Epoch Recomposition + In-Core 8-Wide Super-SIMD Wave (Multi-Object / Recurrent SNN):
+ * Reorders multi-object causal events into cross-core causal epochs (zero intra-core barriers)
+ * and packs up to 8 mutually disjoint events per core into a single conflict-free SIMD wave! */
 static inline void ood_rob_execute_disjoint_wave(ood_cpu_pool_t *pool, ood_rob_t *rob,
                                                  uint64_t total_ops,
                                                  ood_rob_decode_fn decode_fn, ood_rob_wave_fn wave_fn,
                                                  void *user_arg, ood_rob_stats_t *out_stats) {
     uint32_t nt = pool ? ood_cpu_num_threads(pool) : 1u;
-    uint32_t shift = 0u;
-    if (rob && nt > 1u && rob->num_objects > nt) {
-        uint32_t target = rob->num_objects / (nt * 4u);
-        if (target > 64u) target = 64u;
-        while ((1u << (shift + 1u)) <= target && shift < 6u) shift++;
-        uint32_t cl_objs = (rob->obj_stride > 0u && rob->obj_stride < 64u)
-                               ? (uint32_t)((64u + rob->obj_stride - 1u) / rob->obj_stride) : 1u;
-        while ((1u << shift) < cl_objs && (rob->num_objects >> (shift + 1u)) >= nt && shift < 6u) {
-            shift++;
-        }
-    }
+    uint32_t shift = ood_disj_auto_shift_(rob, nt);
     ood_disj_run_common_(pool, rob, total_ops, shift, decode_fn, NULL, NULL, 0u, NULL, wave_fn, user_arg, out_stats);
 }
 
 /* Zero-Decode Strided 2-Key Causal Epoch Recomposition (Scalar + 8-Wide Super-SIMD Wave):
  * Eliminates Core-0 indirect decode_fn overhead by reading uint32_t (key0, key1) directly
  * from strided event arrays while preserving exact cross-core causal epochs & L1d affinity. */
-static inline uint32_t ood_disj_auto_shift_(const ood_rob_t *rob, uint32_t nt) {
-    uint32_t shift = 0u;
-    if (rob && nt > 1u && rob->num_objects > nt) {
-        uint32_t target = rob->num_objects / (nt * 4u);
-        if (target > 64u) target = 64u;
-        while ((1u << (shift + 1u)) <= target && shift < 6u) shift++;
-        uint32_t cl_objs = (rob->obj_stride > 0u && rob->obj_stride < 64u)
-                               ? (uint32_t)((64u + rob->obj_stride - 1u) / rob->obj_stride) : 1u;
-        while ((1u << shift) < cl_objs && (rob->num_objects >> (shift + 1u)) >= nt && shift < 6u) {
-            shift++;
-        }
-    }
-    return shift;
-}
 
 static inline void ood_rob_execute_causal_pairs(ood_cpu_pool_t *pool, ood_rob_t *rob,
                                                 uint64_t total_ops,
