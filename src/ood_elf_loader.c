@@ -711,14 +711,10 @@ static void *ood_passthrough_dlvsym(void *handle, const char *symbol, const char
 typedef struct {
     const float        *ptr;
     int                 K, N, ldb;
-    int                 mode;  /* 1/2=i8, 3=q4_0 */
+    int                 mode;  /* 3=q4_0 */
     ood_gemm_trans_t    tb;
     uint64_t            cksum;
-    ood_gemm_i8_bpack_t b_hi;
-    ood_gemm_i8_bpack_t b_lo;
     ood_gemm_q4_bpack_t b_q4;
-    float               s_hi;
-    float               s_lo;
     _Atomic uint32_t    refcnt;
     _Atomic uint64_t    last_use;
 } ood_bcache_obj_t;
@@ -781,12 +777,7 @@ static inline void ood_bcache_lock_release(void) {
 static inline void ood_bcache_release(ood_bcache_obj_t *obj) {
     if (!obj) return;
     if (atomic_fetch_sub_explicit(&obj->refcnt, 1u, memory_order_acq_rel) == 1u) {
-        if (obj->mode == 3) {
-            ood_gemm_q4_free_b(&obj->b_q4);
-        } else {
-            ood_gemm_i8_free_b(&obj->b_hi);
-            ood_gemm_i8_free_b(&obj->b_lo);
-        }
+        ood_gemm_q4_free_b(&obj->b_q4);
         free(obj);
     }
 }
@@ -807,137 +798,28 @@ static inline uint64_t ood_bcache_cksum(const float *B, int K, int N, int ldb, o
 
 static ood_bcache_obj_t *ood_bcache_build_obj(const float *B, int K, int N, int ldb,
                                               uint64_t ck, int mode, ood_gemm_trans_t tb) {
+    if (mode != 3) return NULL;
     ood_bcache_obj_t *obj = (ood_bcache_obj_t *)calloc(1, sizeof(ood_bcache_obj_t));
     if (!obj) return NULL;
     obj->mode = mode;
     obj->tb   = tb;
-    bool ok = false;
-    if (mode == 3) {
-        if (ood_gemm_q4_pack_b_f32(K, N, B, ldb, tb, &obj->b_q4) == 0) {
-            obj->ptr   = B;
-            obj->K     = K;
-            obj->N     = N;
-            obj->ldb   = ldb;
-            obj->cksum = ck;
-            atomic_store_explicit(&obj->refcnt, 1u, memory_order_relaxed);
-            atomic_store_explicit(&obj->last_use, 1u, memory_order_relaxed);
-            ok = true;
-        }
-    } else {
-        int need_lo = (mode != 2);
-        size_t b_elems = (size_t)K * (size_t)N;
-        int8_t *b_hi_q = (int8_t *)malloc(b_elems);
-        int8_t *b_lo_q = need_lo ? (int8_t *)malloc(b_elems) : NULL;
-        if (b_hi_q && (!need_lo || b_lo_q)) {
-            float sh = 0.0f, sl = 0.0f;
-            if (tb == OOD_GEMM_NO_TRANS && ldb == N) {
-                ood_quantize_dual_i8(B, b_elems, b_hi_q, b_lo_q, &sh, &sl);
-            } else {
-                /* TransB (Y = X @ W^T) or strided ldb: one-time transpose/de-stride + quantize */
-                float amax = 0.0f;
-                int rows = (tb == OOD_GEMM_TRANS) ? N : K;
-                int cols = (tb == OOD_GEMM_TRANS) ? K : N;
-                for (int r = 0; r < rows; r++) {
-                    const float *brow = B + (size_t)r * (size_t)ldb;
-                    for (int c = 0; c < cols; c++) {
-                        float v = brow[c] < 0.0f ? -brow[c] : brow[c];
-                        if (v > amax) amax = v;
-                    }
-                }
-                if (amax < 1e-12f) {
-                    memset(b_hi_q, 0, b_elems);
-                    if (b_lo_q) memset(b_lo_q, 0, b_elems);
-                    sh = 1.0f; sl = 1.0f;
-                } else {
-                    double s_hi_d = (double)amax / 127.0;
-                    double inv_hi_d = 127.0 / (double)amax;
-                    double s_lo_d = s_hi_d / 128.0;
-                    double inv_lo_d = 128.0 / s_hi_d;
-                    sh = (float)s_hi_d;
-                    sl = (float)s_lo_d;
-                    float s_hi_f = (float)s_hi_d, inv_hi_f = (float)inv_hi_d, inv_lo_f = (float)inv_lo_d;
-                    if (tb == OOD_GEMM_NO_TRANS) {
-                        for (int kk = 0; kk < K; kk++) {
-                            const float *brow = B + (size_t)kk * (size_t)ldb;
-                            int8_t *dh = b_hi_q + (size_t)kk * (size_t)N;
-                            int8_t *dl = b_lo_q ? (b_lo_q + (size_t)kk * (size_t)N) : NULL;
-                            for (int nn = 0; nn < N; nn++) {
-                                float v = brow[nn];
-                                float qhf = v * inv_hi_f;
-                                int qh = (qhf >= 0.0f) ? (int)(qhf + 0.5f) : (int)(qhf - 0.5f);
-                                if (qh > 127) qh = 127; else if (qh < -128) qh = -128;
-                                dh[nn] = (int8_t)qh;
-                                if (dl) {
-                                    float qlf = (v - (float)qh * s_hi_f) * inv_lo_f;
-                                    int ql = (qlf >= 0.0f) ? (int)(qlf + 0.5f) : (int)(qlf - 0.5f);
-                                    if (ql > 127) ql = 127; else if (ql < -128) ql = -128;
-                                    dl[nn] = (int8_t)ql;
-                                }
-                            }
-                        }
-                    } else {
-                        /* Blocked 32x32 cache-friendly transpose + quantize for TransB */
-                        for (int n0 = 0; n0 < N; n0 += 32) {
-                            int n1 = (n0 + 32 < N) ? (n0 + 32) : N;
-                            for (int k0 = 0; k0 < K; k0 += 32) {
-                                int k1 = (k0 + 32 < K) ? (k0 + 32) : K;
-                                for (int nn = n0; nn < n1; nn++) {
-                                    const float *brow = B + (size_t)nn * (size_t)ldb;
-                                    for (int kk = k0; kk < k1; kk++) {
-                                        float v = brow[kk];
-                                        float qhf = v * inv_hi_f;
-                                        int qh = (qhf >= 0.0f) ? (int)(qhf + 0.5f) : (int)(qhf - 0.5f);
-                                        if (qh > 127) qh = 127; else if (qh < -128) qh = -128;
-                                        b_hi_q[(size_t)kk * (size_t)N + nn] = (int8_t)qh;
-                                        if (b_lo_q) {
-                                            float qlf = (v - (float)qh * s_hi_f) * inv_lo_f;
-                                            int ql = (qlf >= 0.0f) ? (int)(qlf + 0.5f) : (int)(qlf - 0.5f);
-                                            if (ql > 127) ql = 127; else if (ql < -128) ql = -128;
-                                            b_lo_q[(size_t)kk * (size_t)N + nn] = (int8_t)ql;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            if (ood_gemm_i8_pack_b(K, N, b_hi_q, N, &obj->b_hi) == 0 &&
-                (!need_lo || ood_gemm_i8_pack_b(K, N, b_lo_q, N, &obj->b_lo) == 0)) {
-                obj->ptr   = B;
-                obj->K     = K;
-                obj->N     = N;
-                obj->ldb   = ldb;
-                obj->cksum = ck;
-                obj->s_hi  = sh;
-                obj->s_lo  = sl;
-                atomic_store_explicit(&obj->refcnt, 1u, memory_order_relaxed);
-                atomic_store_explicit(&obj->last_use, 1u, memory_order_relaxed);
-                ok = true;
-            }
-        }
-        free(b_hi_q);
-        free(b_lo_q);
-    }
-    if (!ok) {
-        if (mode == 3) {
-            ood_gemm_q4_free_b(&obj->b_q4);
-        } else {
-            ood_gemm_i8_free_b(&obj->b_hi);
-            ood_gemm_i8_free_b(&obj->b_lo);
-        }
+    if (ood_gemm_q4_pack_b_f32(K, N, B, ldb, tb, &obj->b_q4) != 0) {
+        ood_gemm_q4_free_b(&obj->b_q4);
         free(obj);
         return NULL;
     }
+    obj->ptr   = B;
+    obj->K     = K;
+    obj->N     = N;
+    obj->ldb   = ldb;
+    obj->cksum = ck;
+    atomic_store_explicit(&obj->refcnt, 1u, memory_order_relaxed);
+    atomic_store_explicit(&obj->last_use, 1u, memory_order_relaxed);
     return obj;
 }
 
 typedef struct {
     ood_bcache_l0_slot_t slots[OOD_BCACHE_L0_SLOTS];
-    int8_t              *a_hi;
-    int8_t              *a_lo;
-    size_t               a_hi_cap;
-    size_t               a_lo_cap;
 } ood_bcache_tls_t;
 
 static pthread_key_t  g_bcache_tls_key;
@@ -950,8 +832,6 @@ static void ood_bcache_tls_dtor(void *ptr) {
     for (int i = 0; i < OOD_BCACHE_L0_SLOTS; i++) {
         if (t->slots[i].obj) ood_bcache_release(t->slots[i].obj);
     }
-    free(t->a_hi);
-    free(t->a_lo);
     free(t);
 }
 

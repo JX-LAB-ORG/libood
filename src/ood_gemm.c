@@ -1708,6 +1708,131 @@ typedef struct {
     int dual;
 } ood_i8_par_ctx_t;
 
+#if defined(__aarch64__) && (defined(__ARM_FEATURE_MATMUL_INT8) || defined(__ARM_FEATURE_DOTPROD))
+static inline void uk_arm64_i8_f32_8x32(
+    int k4, int dual,
+    const int32_t *pa_hi, const int32_t *pa_lo,
+    const int32_t *pb_hi, const int32_t *pb_lo,
+    const int32_t *cs_hi, const int32_t *cs_lo,
+    float s_hh, float s_hl, float beta,
+    const float *rs_f, const float *cs_f,
+    float *cptr, int ldc, int mr, int nr
+) {
+#if !defined(__ARM_FEATURE_MATMUL_INT8)
+    const uint8x16_t v_xor80 = vdupq_n_u8(0x80u);
+#endif
+    for (int c0 = 0; c0 < nr; c0 += 16) {
+        int rem_c = nr - c0;
+        for (int r0 = 0; r0 < mr; r0 += 4) {
+            int rem_r = (mr - r0 < 4) ? (mr - r0) : 4;
+            int32x4_t ah[4][4], al[4][4];
+            for (int rr = 0; rr < 4; rr++) {
+                for (int cc = 0; cc < 4; cc++) {
+                    ah[rr][cc] = vdupq_n_s32(0);
+                    al[rr][cc] = vdupq_n_s32(0);
+                }
+            }
+            const int32_t *pah = pa_hi + r0;
+            const int32_t *pal = dual ? (pa_lo + r0) : NULL;
+            const int32_t *pbh = pb_hi + c0;
+            const int32_t *pbl = dual ? (pb_lo + c0) : NULL;
+
+            for (int p = 0; p < k4; p++) {
+                int8x16_t bh0 = vreinterpretq_s8_s32(vld1q_s32(pbh));
+                int8x16_t bh1 = vreinterpretq_s8_s32(vld1q_s32(pbh + 4));
+                int8x16_t bh2 = vreinterpretq_s8_s32(vld1q_s32(pbh + 8));
+                int8x16_t bh3 = vreinterpretq_s8_s32(vld1q_s32(pbh + 12));
+                for (int rr = 0; rr < rem_r; rr++) {
+                    uint8x16_t uah = vreinterpretq_u8_u32(vdupq_n_u32((uint32_t)pah[rr]));
+#if defined(__ARM_FEATURE_MATMUL_INT8)
+                    ah[rr][0] = vusdotq_s32(ah[rr][0], uah, bh0);
+                    ah[rr][1] = vusdotq_s32(ah[rr][1], uah, bh1);
+                    ah[rr][2] = vusdotq_s32(ah[rr][2], uah, bh2);
+                    ah[rr][3] = vusdotq_s32(ah[rr][3], uah, bh3);
+#else
+                    int8x16_t sah = vreinterpretq_s8_u8(veorq_u8(uah, v_xor80));
+                    ah[rr][0] = vdotq_s32(ah[rr][0], sah, bh0);
+                    ah[rr][1] = vdotq_s32(ah[rr][1], sah, bh1);
+                    ah[rr][2] = vdotq_s32(ah[rr][2], sah, bh2);
+                    ah[rr][3] = vdotq_s32(ah[rr][3], sah, bh3);
+#endif
+                }
+                if (dual) {
+                    int8x16_t bl0 = vreinterpretq_s8_s32(vld1q_s32(pbl));
+                    int8x16_t bl1 = vreinterpretq_s8_s32(vld1q_s32(pbl + 4));
+                    int8x16_t bl2 = vreinterpretq_s8_s32(vld1q_s32(pbl + 8));
+                    int8x16_t bl3 = vreinterpretq_s8_s32(vld1q_s32(pbl + 12));
+                    for (int rr = 0; rr < rem_r; rr++) {
+                        uint8x16_t uah = vreinterpretq_u8_u32(vdupq_n_u32((uint32_t)pah[rr]));
+                        uint8x16_t ual = vreinterpretq_u8_u32(vdupq_n_u32((uint32_t)pal[rr]));
+#if defined(__ARM_FEATURE_MATMUL_INT8)
+                        al[rr][0] = vusdotq_s32(vusdotq_s32(al[rr][0], ual, bh0), uah, bl0);
+                        al[rr][1] = vusdotq_s32(vusdotq_s32(al[rr][1], ual, bh1), uah, bl1);
+                        al[rr][2] = vusdotq_s32(vusdotq_s32(al[rr][2], ual, bh2), uah, bl2);
+                        al[rr][3] = vusdotq_s32(vusdotq_s32(al[rr][3], ual, bh3), uah, bl3);
+#else
+                        int8x16_t sah = vreinterpretq_s8_u8(veorq_u8(uah, v_xor80));
+                        int8x16_t sal = vreinterpretq_s8_u8(veorq_u8(ual, v_xor80));
+                        al[rr][0] = vdotq_s32(vdotq_s32(al[rr][0], sal, bh0), sah, bl0);
+                        al[rr][1] = vdotq_s32(vdotq_s32(al[rr][1], sal, bh1), sah, bl1);
+                        al[rr][2] = vdotq_s32(vdotq_s32(al[rr][2], sal, bh2), sah, bl2);
+                        al[rr][3] = vdotq_s32(vdotq_s32(al[rr][3], sal, bh3), sah, bl3);
+#endif
+                    }
+                    pal += OOD_I8_MR;
+                    pbl += OOD_I8_NR;
+                }
+                pah += OOD_I8_MR;
+                pbh += OOD_I8_NR;
+            }
+
+            int32x4_t v_cs_hi[4], v_cs_lo[4];
+            for (int cc = 0; cc < 4; cc++) {
+#if defined(__ARM_FEATURE_MATMUL_INT8)
+                v_cs_hi[cc] = vld1q_s32(cs_hi + c0 + cc * 4);
+                v_cs_lo[cc] = dual ? vaddq_s32(v_cs_hi[cc], vld1q_s32(cs_lo + c0 + cc * 4))
+                                   : vdupq_n_s32(0);
+#else
+                (void)cs_hi; (void)cs_lo;
+                v_cs_hi[cc] = vdupq_n_s32(0);
+                v_cs_lo[cc] = vdupq_n_s32(0);
+#endif
+            }
+            for (int rr = 0; rr < rem_r; rr++) {
+                float *crow = cptr + (size_t)(r0 + rr) * ldc + c0;
+                float out_buf[16];
+                for (int cc = 0; cc < 4; cc++) {
+                    float32x4_t fh = vcvtq_f32_s32(vsubq_s32(ah[rr][cc], v_cs_hi[cc]));
+                    float32x4_t res;
+                    if (dual) {
+                        float32x4_t fl = vcvtq_f32_s32(vsubq_s32(al[rr][cc], v_cs_lo[cc]));
+                        res = vfmaq_n_f32(vmulq_n_f32(fh, s_hh), fl, s_hl);
+                    } else if (rs_f && cs_f) {
+                        float32x4_t vsc = vmulq_n_f32(vld1q_f32(cs_f + c0 + cc * 4), rs_f[r0 + rr]);
+                        res = vmulq_f32(fh, vsc);
+                    } else {
+                        res = vmulq_n_f32(fh, s_hh);
+                    }
+                    if (rem_c >= 16) {
+                        if (beta != 0.0f) res = vfmaq_n_f32(res, vld1q_f32(crow + cc * 4), beta);
+                        vst1q_f32(crow + cc * 4, res);
+                    } else {
+                        vst1q_f32(out_buf + cc * 4, res);
+                    }
+                }
+                if (rem_c < 16) {
+                    if (beta != 0.0f) {
+                        for (int j = 0; j < rem_c; j++) crow[j] = out_buf[j] + beta * crow[j];
+                    } else {
+                        memcpy(crow, out_buf, (size_t)rem_c * sizeof(float));
+                    }
+                }
+            }
+        }
+    }
+}
+#endif
+
 static void ood_i8_tile_worker(uint32_t wid, size_t begin, size_t end, void *vctx) {
     (void)wid;
     ood_i8_par_ctx_t *g = (ood_i8_par_ctx_t *)vctx;
@@ -2460,7 +2585,7 @@ static inline uint16_t ood_f32_to_f16_scalar(float f) {
     return (uint16_t)h;
 }
 
-static inline float ood_f16_to_f32_scalar(uint16_t h) {
+static inline float ood_fp16_to_f32_scalar(uint16_t h) {
     uint32_t sign = ((uint32_t)h & 0x8000u) << 16;
     uint32_t exp  = ((uint32_t)h >> 10) & 0x1Fu;
     uint32_t mant = (uint32_t)h & 0x03FFu;
@@ -2744,7 +2869,7 @@ static inline void ood_q4_panel16_dot_neon_i8mm(
         float32x4_t sc3 = vcvt_f32_f16(vld1_f16((const __fp16 *)&blk[kg].scales_f16[12]));
 #else
         float sc_arr[16];
-        for (int c = 0; c < 16; c++) sc_arr[c] = ood_f16_to_f32_scalar(blk[kg].scales_f16[c]);
+        for (int c = 0; c < 16; c++) sc_arr[c] = ood_fp16_to_f32_scalar(blk[kg].scales_f16[c]);
         float32x4_t sc0 = vld1q_f32(sc_arr + 0);
         float32x4_t sc1 = vld1q_f32(sc_arr + 4);
         float32x4_t sc2 = vld1q_f32(sc_arr + 8);
@@ -2856,7 +2981,7 @@ void ood_gemv_q4_slice_pc(
                 d3 = vdotq_s32(d3, ah, vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(n3, 4)),    v_8));
             }
             float sc[16];
-            for (int c = 0; c < 16; c++) sc[c] = ood_f16_to_f32_scalar(b->scales_f16[c]);
+            for (int c = 0; c < 16; c++) sc[c] = ood_fp16_to_f32_scalar(b->scales_f16[c]);
             acc0 = vfmaq_f32(acc0, vcvtq_f32_s32(d0), vld1q_f32(sc +  0));
             acc1 = vfmaq_f32(acc1, vcvtq_f32_s32(d1), vld1q_f32(sc +  4));
             acc2 = vfmaq_f32(acc2, vcvtq_f32_s32(d2), vld1q_f32(sc +  8));
@@ -2888,7 +3013,7 @@ void ood_gemv_q4_slice_pc(
                 }
             }
             dot -= 128 * (int32_t)blk[kg].col_sums[col];
-            acc += (float)dot * ood_f16_to_f32_scalar(blk[kg].scales_f16[col]);
+            acc += (float)dot * ood_fp16_to_f32_scalar(blk[kg].scales_f16[col]);
         }
         c_f32[j] = acc * sa;
     }
@@ -3187,7 +3312,7 @@ void ood_quantize_f16_dual_i8(
     amax = _mm512_reduce_max_ps(vmax);
 #endif
     for (; i < n; i++) {
-        float v = ood_f16_to_f32_scalar(src_f16[i]);
+        float v = ood_fp16_to_f32_scalar(src_f16[i]);
         if (v < 0.0f) v = -v;
         if (v > amax) amax = v;
     }
@@ -3228,7 +3353,7 @@ void ood_quantize_f16_dual_i8(
         }
 #endif
         for (; i < n; i++) {
-            double v = (double)ood_f16_to_f32_scalar(src_f16[i]);
+            double v = (double)ood_fp16_to_f32_scalar(src_f16[i]);
             int qh = ood_round_clamp_i8(v * inv_hi_d);
             double rem = v - (double)qh * s_hi_d;
             int ql = ood_round_clamp_i8(rem * inv_lo_d);
@@ -3248,88 +3373,9 @@ void ood_quantize_f16_dual_i8(
         }
 #endif
         for (; i < n; i++) {
-            hi[i] = (int8_t)ood_round_clamp_i8((double)ood_f16_to_f32_scalar(src_f16[i]) * inv_hi_d);
+            hi[i] = (int8_t)ood_round_clamp_i8((double)ood_fp16_to_f32_scalar(src_f16[i]) * inv_hi_d);
         }
     }
-}
-
-void ood_gemm_f16(
-    ood_cpu_pool_t *pool,
-    ood_gemm_trans_t transA, ood_gemm_trans_t transB,
-    int M, int N, int K,
-    float alpha,
-    const uint16_t *A_f16, int lda,
-    const uint16_t *B_f16, int ldb,
-    float beta,
-    float *C_f32, int ldc
-) {
-    if (M <= 0 || N <= 0) return;
-    if (K <= 0 || alpha == 0.0f) {
-        for (int i = 0; i < M; i++) {
-            float *cr = C_f32 + (size_t)i * ldc;
-            if (beta == 0.0f) memset(cr, 0, (size_t)N * sizeof(float));
-            else if (beta != 1.0f) for (int j = 0; j < N; j++) cr[j] *= beta;
-        }
-        return;
-    }
-
-    size_t a_elems = (size_t)M * (size_t)K;
-    size_t b_elems = (size_t)K * (size_t)N;
-    int8_t *a_hi = (int8_t *)malloc(a_elems);
-    int8_t *a_lo = (int8_t *)malloc(a_elems);
-    int8_t *b_hi = (int8_t *)malloc(b_elems);
-    int8_t *b_lo = (int8_t *)malloc(b_elems);
-    if (!a_hi || !a_lo || !b_hi || !b_lo) {
-        free(a_hi); free(a_lo); free(b_hi); free(b_lo);
-        return;
-    }
-
-    float sa_hi = 1.0f, sa_lo = 1.0f, sb_hi = 1.0f, sb_lo = 1.0f;
-    if (transA == OOD_GEMM_NO_TRANS && lda == K) {
-        ood_quantize_f16_dual_i8(A_f16, a_elems, a_hi, a_lo, &sa_hi, &sa_lo);
-    } else {
-        uint16_t *atmp = (uint16_t *)malloc(a_elems * sizeof(uint16_t));
-        if (atmp) {
-            for (int m = 0; m < M; m++) {
-                uint16_t *dst = atmp + (size_t)m * (size_t)K;
-                if (transA == OOD_GEMM_NO_TRANS) {
-                    memcpy(dst, A_f16 + (size_t)m * (size_t)lda, (size_t)K * sizeof(uint16_t));
-                } else {
-                    for (int k = 0; k < K; k++) dst[k] = A_f16[(size_t)k * (size_t)lda + m];
-                }
-            }
-            ood_quantize_f16_dual_i8(atmp, a_elems, a_hi, a_lo, &sa_hi, &sa_lo);
-            free(atmp);
-        }
-    }
-
-    if (transB == OOD_GEMM_NO_TRANS && ldb == N) {
-        ood_quantize_f16_dual_i8(B_f16, b_elems, b_hi, b_lo, &sb_hi, &sb_lo);
-    } else {
-        uint16_t *btmp = (uint16_t *)malloc(b_elems * sizeof(uint16_t));
-        if (btmp) {
-            for (int k = 0; k < K; k++) {
-                uint16_t *dst = btmp + (size_t)k * (size_t)N;
-                if (transB == OOD_GEMM_NO_TRANS) {
-                    memcpy(dst, B_f16 + (size_t)k * (size_t)ldb, (size_t)N * sizeof(uint16_t));
-                } else {
-                    for (int n = 0; n < N; n++) dst[n] = B_f16[(size_t)n * (size_t)ldb + k];
-                }
-            }
-            ood_quantize_f16_dual_i8(btmp, b_elems, b_hi, b_lo, &sb_hi, &sb_lo);
-            free(btmp);
-        }
-    }
-
-    ood_gemm_i8_bpack_t bp_hi = {0}, bp_lo = {0};
-    if (ood_gemm_i8_pack_b(K, N, b_hi, N, &bp_hi) == 0 &&
-        ood_gemm_i8_pack_b(K, N, b_lo, N, &bp_lo) == 0) {
-        ood_gemm_dual_i8_fused_ex(pool, M, N, K, a_hi, a_lo, K, &bp_hi, &bp_lo,
-                                  sa_hi * sb_hi * alpha, sa_hi * sb_lo * alpha, beta, C_f32, ldc);
-    }
-    ood_gemm_i8_free_b(&bp_hi);
-    ood_gemm_i8_free_b(&bp_lo);
-    free(a_hi); free(a_lo); free(b_hi); free(b_lo);
 }
 
 /* =========================================================================
@@ -3432,6 +3478,25 @@ static void ood_stream_pack_B_f32_i8(
         }
     }
     float vmx = _mm512_reduce_max_ps(vmax);
+    if (vmx > amax) amax = vmx;
+#elif defined(__aarch64__) || defined(__ARM_NEON)
+    float32x4_t vmax = vdupq_n_f32(0.0f);
+    if (transB == OOD_GEMM_NO_TRANS) {
+        for (int k = 0; k < kc; k++) {
+            const float *row = B + (size_t)k * ldb;
+            int j = 0;
+            for (; j + 4 <= nc; j += 4) vmax = vmaxq_f32(vmax, vabsq_f32(vld1q_f32(row + j)));
+            for (; j < nc; j++) { float a = row[j] < 0.0f ? -row[j] : row[j]; if (a > amax) amax = a; }
+        }
+    } else {
+        for (int j = 0; j < nc; j++) {
+            const float *row = B + (size_t)j * ldb;
+            int k = 0;
+            for (; k + 4 <= kc; k += 4) vmax = vmaxq_f32(vmax, vabsq_f32(vld1q_f32(row + k)));
+            for (; k < kc; k++) { float a = row[k] < 0.0f ? -row[k] : row[k]; if (a > amax) amax = a; }
+        }
+    }
+    float vmx = vmaxvq_f32(vmax);
     if (vmx > amax) amax = vmx;
 #else
     if (transB == OOD_GEMM_NO_TRANS) {
@@ -3720,6 +3785,25 @@ static void ood_stream_pack_A_f32_i8(
     }
     float vmx = _mm512_reduce_max_ps(vmax);
     if (vmx > amax) amax = vmx;
+#elif defined(__aarch64__) || defined(__ARM_NEON)
+    float32x4_t vmax = vdupq_n_f32(0.0f);
+    if (transA == OOD_GEMM_NO_TRANS) {
+        for (int i = 0; i < mc; i++) {
+            const float *row = A + (size_t)i * lda;
+            int k = 0;
+            for (; k + 4 <= kc; k += 4) vmax = vmaxq_f32(vmax, vabsq_f32(vld1q_f32(row + k)));
+            for (; k < kc; k++) { float a = row[k] < 0.0f ? -row[k] : row[k]; if (a > amax) amax = a; }
+        }
+    } else {
+        for (int k = 0; k < kc; k++) {
+            const float *row = A + (size_t)k * lda;
+            int i = 0;
+            for (; i + 4 <= mc; i += 4) vmax = vmaxq_f32(vmax, vabsq_f32(vld1q_f32(row + i)));
+            for (; i < mc; i++) { float a = row[i] < 0.0f ? -row[i] : row[i]; if (a > amax) amax = a; }
+        }
+    }
+    float vmx = vmaxvq_f32(vmax);
+    if (vmx > amax) amax = vmx;
 #else
     if (transA == OOD_GEMM_NO_TRANS) {
         for (int i = 0; i < mc; i++) {
@@ -3762,7 +3846,7 @@ static void ood_stream_pack_A_f32_i8(
         int32_t *dh = pa_hi + (size_t)(i / OOD_I8_MR) * (size_t)k4 * OOD_I8_MR;
         int32_t *dl = dual ? (pa_lo + (size_t)(i / OOD_I8_MR) * (size_t)k4 * OOD_I8_MR) : NULL;
 #if defined(__AVX512F__)
-        if (transA == OOD_GEMM_NO_TRANS && (kc & 15) == 0) {
+        if (transA == OOD_GEMM_NO_TRANS) {
             __m512 vinv_hi = _mm512_set1_ps(inv_hi);
             __m512 vs_hi   = _mm512_set1_ps(s_hi);
             __m512 vinv_lo = _mm512_set1_ps(inv_lo);
@@ -3771,7 +3855,8 @@ static void ood_stream_pack_A_f32_i8(
             __m128i vxor80 = _mm_set1_epi32((int)0x80808080u);
             for (int r = 0; r < mr; r++) {
                 const float *arow = A + (size_t)(i + r) * lda;
-                for (int k = 0; k < kc; k += 16) {
+                int k = 0;
+                for (; k + 16 <= kc; k += 16) {
                     int p0 = k / 4;
                     __m512 v = _mm512_loadu_ps(arow + k);
                     __m512i qhi = _mm512_cvtps_epi32(_mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(v, vinv_hi), vmin_c), vmax_c));
@@ -3793,6 +3878,27 @@ static void ood_stream_pack_A_f32_i8(
                         dl[(size_t)(p0 + 2) * OOD_I8_MR + r] = (int32_t)wl[2];
                         dl[(size_t)(p0 + 3) * OOD_I8_MR + r] = (int32_t)wl[3];
                     }
+                }
+                for (int p = k / 4; p < k4; p++) {
+                    int k0 = 4 * p;
+                    uint32_t qh = 0u, ql = 0u;
+                    for (int b = 0; b < 4; b++) {
+                        int kk = k0 + b;
+                        if (kk < kc) {
+                            float f = arow[kk];
+                            int ih = ood_round_clamp_i8((double)(f * inv_hi));
+                            qh |= ((uint32_t)(uint8_t)((int8_t)ih ^ (int8_t)0x80)) << (8 * b);
+                            if (dual) {
+                                int il = ood_round_clamp_i8((double)((f - (float)ih * s_hi) * inv_lo));
+                                ql |= ((uint32_t)(uint8_t)((int8_t)il ^ (int8_t)0x80)) << (8 * b);
+                            }
+                        } else {
+                            qh |= 0x80u << (8 * b);
+                            ql |= 0x80u << (8 * b);
+                        }
+                    }
+                    dh[(size_t)p * OOD_I8_MR + r] = (int32_t)qh;
+                    if (dl) dl[(size_t)p * OOD_I8_MR + r] = (int32_t)ql;
                 }
             }
             if (mr < OOD_I8_MR) {
@@ -3873,15 +3979,477 @@ static void ood_stream_pack_A_f32_i8(
     }
 }
 
+/* Register-fused FP16 -> VNNI-packed B panel [kc x nc] directly into (pb_hi, pb_lo, cs_hi, cs_lo) */
+static void ood_stream_pack_B_f16_i8(
+    int kc, int nc, ood_gemm_trans_t transB,
+    const uint16_t *B, int ldb,
+    int32_t *pb_hi, int32_t *pb_lo,
+    int32_t *cs_hi, int32_t *cs_lo,
+    float *out_sb_hi, float *out_sb_lo
+) {
+    int k_pad = (kc + 3) & ~3;
+    int k4 = k_pad / 4;
+    int nc_pad = (nc + OOD_I8_NR - 1) & ~(OOD_I8_NR - 1);
+
+    float amax = 0.0f;
+#if defined(__AVX512F__) && defined(__F16C__)
+    __m512 vmax = _mm512_setzero_ps();
+    __m512i smask = _mm512_set1_epi32(0x7fffffff);
+    if (transB == OOD_GEMM_NO_TRANS) {
+        for (int k = 0; k < kc; k++) {
+            const uint16_t *row = B + (size_t)k * ldb;
+            int j = 0;
+            for (; j + 16 <= nc; j += 16) {
+                __m512 v = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(row + j)));
+                vmax = _mm512_max_ps(vmax, _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(v), smask)));
+            }
+            for (; j < nc; j++) { float a = ood_fp16_to_f32_scalar(row[j]); if (a < 0.0f) a = -a; if (a > amax) amax = a; }
+        }
+    } else {
+        for (int j = 0; j < nc; j++) {
+            const uint16_t *row = B + (size_t)j * ldb;
+            int k = 0;
+            for (; k + 16 <= kc; k += 16) {
+                __m512 v = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(row + k)));
+                vmax = _mm512_max_ps(vmax, _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(v), smask)));
+            }
+            for (; k < kc; k++) { float a = ood_fp16_to_f32_scalar(row[k]); if (a < 0.0f) a = -a; if (a > amax) amax = a; }
+        }
+    }
+    float vmx = _mm512_reduce_max_ps(vmax);
+    if (vmx > amax) amax = vmx;
+#else
+    if (transB == OOD_GEMM_NO_TRANS) {
+        for (int k = 0; k < kc; k++) {
+            const uint16_t *row = B + (size_t)k * ldb;
+            for (int j = 0; j < nc; j++) { float a = ood_fp16_to_f32_scalar(row[j]); if (a < 0.0f) a = -a; if (a > amax) amax = a; }
+        }
+    } else {
+        for (int j = 0; j < nc; j++) {
+            const uint16_t *row = B + (size_t)j * ldb;
+            for (int k = 0; k < kc; k++) { float a = ood_fp16_to_f32_scalar(row[k]); if (a < 0.0f) a = -a; if (a > amax) amax = a; }
+        }
+    }
+#endif
+
+    memset(cs_hi, 0, (size_t)nc_pad * sizeof(int32_t));
+    memset(cs_lo, 0, (size_t)nc_pad * sizeof(int32_t));
+    if (amax < 1e-12f) {
+        memset(pb_hi, 0, (size_t)nc_pad * (size_t)k4 * sizeof(int32_t));
+        memset(pb_lo, 0, (size_t)nc_pad * (size_t)k4 * sizeof(int32_t));
+        *out_sb_hi = 0.0f;
+        *out_sb_lo = 0.0f;
+        return;
+    }
+
+    float s_hi   = amax / 127.0f;
+    float inv_hi = 127.0f / amax;
+    float s_lo   = s_hi / 128.0f;
+    float inv_lo = 128.0f / s_hi;
+    *out_sb_hi = s_hi;
+    *out_sb_lo = s_lo;
+
+#if defined(__AVX512F__) && defined(__F16C__)
+    __m512 vinv_hi = _mm512_set1_ps(inv_hi);
+    __m512 vs_hi   = _mm512_set1_ps(s_hi);
+    __m512 vinv_lo = _mm512_set1_ps(inv_lo);
+    __m512 vmin_c  = _mm512_set1_ps(-127.0f);
+    __m512 vmax_c  = _mm512_set1_ps(127.0f);
+    if (transB == OOD_GEMM_NO_TRANS) {
+        __m512i vmask8 = _mm512_set1_epi32(0xFF);
+        for (int j = 0; j < nc_pad; j += OOD_I8_NR) {
+            int nr = (nc - j < OOD_I8_NR) ? (nc - j) : OOD_I8_NR;
+            int32_t *dh = pb_hi + (size_t)(j / OOD_I8_NR) * (size_t)k4 * OOD_I8_NR;
+            int32_t *dl = pb_lo + (size_t)(j / OOD_I8_NR) * (size_t)k4 * OOD_I8_NR;
+            __m512i ch0 = _mm512_setzero_si512(), ch1 = _mm512_setzero_si512();
+            __m512i cl0 = _mm512_setzero_si512(), cl1 = _mm512_setzero_si512();
+            int full0 = (nr >= 16), full1 = (nr >= 32);
+            for (int p = 0; p < k4; p++) {
+                int k0 = 4 * p;
+                const uint16_t *r0 = (k0 + 0 < kc) ? (B + (size_t)(k0 + 0) * ldb + j) : NULL;
+                const uint16_t *r1 = (k0 + 1 < kc) ? (B + (size_t)(k0 + 1) * ldb + j) : NULL;
+                const uint16_t *r2 = (k0 + 2 < kc) ? (B + (size_t)(k0 + 2) * ldb + j) : NULL;
+                const uint16_t *r3 = (k0 + 3 < kc) ? (B + (size_t)(k0 + 3) * ldb + j) : NULL;
+
+                __m512 f0, f1, f2, f3;
+                if (full0) {
+                    f0 = r0 ? _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)r0)) : _mm512_setzero_ps();
+                    f1 = r1 ? _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)r1)) : _mm512_setzero_ps();
+                    f2 = r2 ? _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)r2)) : _mm512_setzero_ps();
+                    f3 = r3 ? _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)r3)) : _mm512_setzero_ps();
+                } else {
+                    float t0[16] = {0}, t1[16] = {0}, t2[16] = {0}, t3[16] = {0};
+                    for (int c = 0; c < nr; c++) {
+                        if (r0) t0[c] = ood_fp16_to_f32_scalar(r0[c]);
+                        if (r1) t1[c] = ood_fp16_to_f32_scalar(r1[c]);
+                        if (r2) t2[c] = ood_fp16_to_f32_scalar(r2[c]);
+                        if (r3) t3[c] = ood_fp16_to_f32_scalar(r3[c]);
+                    }
+                    f0 = _mm512_loadu_ps(t0); f1 = _mm512_loadu_ps(t1);
+                    f2 = _mm512_loadu_ps(t2); f3 = _mm512_loadu_ps(t3);
+                }
+                __m512i q0 = _mm512_cvtps_epi32(_mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(f0, vinv_hi), vmin_c), vmax_c));
+                __m512i q1 = _mm512_cvtps_epi32(_mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(f1, vinv_hi), vmin_c), vmax_c));
+                __m512i q2 = _mm512_cvtps_epi32(_mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(f2, vinv_hi), vmin_c), vmax_c));
+                __m512i q3 = _mm512_cvtps_epi32(_mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(f3, vinv_hi), vmin_c), vmax_c));
+                ch0 = _mm512_add_epi32(ch0, _mm512_add_epi32(_mm512_add_epi32(q0, q1), _mm512_add_epi32(q2, q3)));
+                __m512i qh = _mm512_or_si512(
+                    _mm512_or_si512(_mm512_and_si512(q0, vmask8), _mm512_slli_epi32(_mm512_and_si512(q1, vmask8), 8)),
+                    _mm512_or_si512(_mm512_slli_epi32(_mm512_and_si512(q2, vmask8), 16), _mm512_slli_epi32(_mm512_and_si512(q3, vmask8), 24)));
+                _mm512_storeu_si512((void *)dh, qh);
+                __m512i l0 = _mm512_cvtps_epi32(_mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(_mm512_fnmadd_ps(_mm512_cvtepi32_ps(q0), vs_hi, f0), vinv_lo), vmin_c), vmax_c));
+                __m512i l1 = _mm512_cvtps_epi32(_mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(_mm512_fnmadd_ps(_mm512_cvtepi32_ps(q1), vs_hi, f1), vinv_lo), vmin_c), vmax_c));
+                __m512i l2 = _mm512_cvtps_epi32(_mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(_mm512_fnmadd_ps(_mm512_cvtepi32_ps(q2), vs_hi, f2), vinv_lo), vmin_c), vmax_c));
+                __m512i l3 = _mm512_cvtps_epi32(_mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(_mm512_fnmadd_ps(_mm512_cvtepi32_ps(q3), vs_hi, f3), vinv_lo), vmin_c), vmax_c));
+                cl0 = _mm512_add_epi32(cl0, _mm512_add_epi32(_mm512_add_epi32(l0, l1), _mm512_add_epi32(l2, l3)));
+                __m512i ql = _mm512_or_si512(
+                    _mm512_or_si512(_mm512_and_si512(l0, vmask8), _mm512_slli_epi32(_mm512_and_si512(l1, vmask8), 8)),
+                    _mm512_or_si512(_mm512_slli_epi32(_mm512_and_si512(l2, vmask8), 16), _mm512_slli_epi32(_mm512_and_si512(l3, vmask8), 24)));
+                _mm512_storeu_si512((void *)dl, ql);
+
+                if (nr > 16) {
+                    __m512 g0, g1, g2, g3;
+                    if (full1) {
+                        g0 = r0 ? _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(r0 + 16))) : _mm512_setzero_ps();
+                        g1 = r1 ? _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(r1 + 16))) : _mm512_setzero_ps();
+                        g2 = r2 ? _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(r2 + 16))) : _mm512_setzero_ps();
+                        g3 = r3 ? _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(r3 + 16))) : _mm512_setzero_ps();
+                    } else {
+                        float t0[16] = {0}, t1[16] = {0}, t2[16] = {0}, t3[16] = {0};
+                        for (int c = 0; c < nr - 16; c++) {
+                            if (r0) t0[c] = ood_fp16_to_f32_scalar(r0[16 + c]);
+                            if (r1) t1[c] = ood_fp16_to_f32_scalar(r1[16 + c]);
+                            if (r2) t2[c] = ood_fp16_to_f32_scalar(r2[16 + c]);
+                            if (r3) t3[c] = ood_fp16_to_f32_scalar(r3[16 + c]);
+                        }
+                        g0 = _mm512_loadu_ps(t0); g1 = _mm512_loadu_ps(t1);
+                        g2 = _mm512_loadu_ps(t2); g3 = _mm512_loadu_ps(t3);
+                    }
+                    __m512i rq0 = _mm512_cvtps_epi32(_mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(g0, vinv_hi), vmin_c), vmax_c));
+                    __m512i rq1 = _mm512_cvtps_epi32(_mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(g1, vinv_hi), vmin_c), vmax_c));
+                    __m512i rq2 = _mm512_cvtps_epi32(_mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(g2, vinv_hi), vmin_c), vmax_c));
+                    __m512i rq3 = _mm512_cvtps_epi32(_mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(g3, vinv_hi), vmin_c), vmax_c));
+                    ch1 = _mm512_add_epi32(ch1, _mm512_add_epi32(_mm512_add_epi32(rq0, rq1), _mm512_add_epi32(rq2, rq3)));
+                    __m512i qh1 = _mm512_or_si512(
+                        _mm512_or_si512(_mm512_and_si512(rq0, vmask8), _mm512_slli_epi32(_mm512_and_si512(rq1, vmask8), 8)),
+                        _mm512_or_si512(_mm512_slli_epi32(_mm512_and_si512(rq2, vmask8), 16), _mm512_slli_epi32(_mm512_and_si512(rq3, vmask8), 24)));
+                    _mm512_storeu_si512((void *)(dh + 16), qh1);
+                    __m512i rl0 = _mm512_cvtps_epi32(_mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(_mm512_fnmadd_ps(_mm512_cvtepi32_ps(rq0), vs_hi, g0), vinv_lo), vmin_c), vmax_c));
+                    __m512i rl1 = _mm512_cvtps_epi32(_mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(_mm512_fnmadd_ps(_mm512_cvtepi32_ps(rq1), vs_hi, g1), vinv_lo), vmin_c), vmax_c));
+                    __m512i rl2 = _mm512_cvtps_epi32(_mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(_mm512_fnmadd_ps(_mm512_cvtepi32_ps(rq2), vs_hi, g2), vinv_lo), vmin_c), vmax_c));
+                    __m512i rl3 = _mm512_cvtps_epi32(_mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(_mm512_fnmadd_ps(_mm512_cvtepi32_ps(rq3), vs_hi, g3), vinv_lo), vmin_c), vmax_c));
+                    cl1 = _mm512_add_epi32(cl1, _mm512_add_epi32(_mm512_add_epi32(rl0, rl1), _mm512_add_epi32(rl2, rl3)));
+                    __m512i ql1 = _mm512_or_si512(
+                        _mm512_or_si512(_mm512_and_si512(rl0, vmask8), _mm512_slli_epi32(_mm512_and_si512(rl1, vmask8), 8)),
+                        _mm512_or_si512(_mm512_slli_epi32(_mm512_and_si512(rl2, vmask8), 16), _mm512_slli_epi32(_mm512_and_si512(rl3, vmask8), 24)));
+                    _mm512_storeu_si512((void *)(dl + 16), ql1);
+                } else {
+                    _mm512_storeu_si512((void *)(dh + 16), _mm512_setzero_si512());
+                    _mm512_storeu_si512((void *)(dl + 16), _mm512_setzero_si512());
+                }
+                dh += OOD_I8_NR; dl += OOD_I8_NR;
+            }
+            _mm512_storeu_si512((void *)(cs_hi + j),      _mm512_slli_epi32(ch0, 7));
+            _mm512_storeu_si512((void *)(cs_hi + j + 16), _mm512_slli_epi32(ch1, 7));
+            _mm512_storeu_si512((void *)(cs_lo + j),      _mm512_slli_epi32(cl0, 7));
+            _mm512_storeu_si512((void *)(cs_lo + j + 16), _mm512_slli_epi32(cl1, 7));
+        }
+        return;
+    } else {
+        for (int j = 0; j < nc_pad; j += OOD_I8_NR) {
+            int32_t *panel_h = pb_hi + (size_t)(j / OOD_I8_NR) * (size_t)k4 * OOD_I8_NR;
+            int32_t *panel_l = pb_lo + (size_t)(j / OOD_I8_NR) * (size_t)k4 * OOD_I8_NR;
+            for (int c = 0; c < OOD_I8_NR; c++) {
+                int jj = j + c;
+                if (jj >= nc) {
+                    for (int p = 0; p < k4; p++) {
+                        panel_h[(size_t)p * OOD_I8_NR + c] = 0;
+                        panel_l[(size_t)p * OOD_I8_NR + c] = 0;
+                    }
+                    continue;
+                }
+                const uint16_t *brow = B + (size_t)jj * ldb;
+                __m512i vsh = _mm512_setzero_si512(), vsl = _mm512_setzero_si512();
+                int k = 0;
+                for (; k + 16 <= kc; k += 16) {
+                    int p0 = k / 4;
+                    __m512 v = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(brow + k)));
+                    __m512i qhi = _mm512_cvtps_epi32(_mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(v, vinv_hi), vmin_c), vmax_c));
+                    vsh = _mm512_add_epi32(vsh, qhi);
+                    uint32_t w[4]; _mm_storeu_si128((__m128i *)w, _mm512_cvtepi32_epi8(qhi));
+                    panel_h[(size_t)(p0 + 0) * OOD_I8_NR + c] = (int32_t)w[0];
+                    panel_h[(size_t)(p0 + 1) * OOD_I8_NR + c] = (int32_t)w[1];
+                    panel_h[(size_t)(p0 + 2) * OOD_I8_NR + c] = (int32_t)w[2];
+                    panel_h[(size_t)(p0 + 3) * OOD_I8_NR + c] = (int32_t)w[3];
+                    __m512 rem = _mm512_fnmadd_ps(_mm512_cvtepi32_ps(qhi), vs_hi, v);
+                    __m512i qli = _mm512_cvtps_epi32(_mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(rem, vinv_lo), vmin_c), vmax_c));
+                    vsl = _mm512_add_epi32(vsl, qli);
+                    uint32_t wl[4]; _mm_storeu_si128((__m128i *)wl, _mm512_cvtepi32_epi8(qli));
+                    panel_l[(size_t)(p0 + 0) * OOD_I8_NR + c] = (int32_t)wl[0];
+                    panel_l[(size_t)(p0 + 1) * OOD_I8_NR + c] = (int32_t)wl[1];
+                    panel_l[(size_t)(p0 + 2) * OOD_I8_NR + c] = (int32_t)wl[2];
+                    panel_l[(size_t)(p0 + 3) * OOD_I8_NR + c] = (int32_t)wl[3];
+                }
+                int32_t sh_sum = _mm512_reduce_add_epi32(vsh);
+                int32_t sl_sum = _mm512_reduce_add_epi32(vsl);
+                for (int p = k / 4; p < k4; p++) {
+                    int k0 = 4 * p;
+                    uint32_t qh = 0u, ql = 0u;
+                    for (int b = 0; b < 4; b++) {
+                        int kk = k0 + b;
+                        float f = (kk < kc) ? ood_fp16_to_f32_scalar(brow[kk]) : 0.0f;
+                        int ih = ood_round_clamp_i8((double)(f * inv_hi));
+                        int il = ood_round_clamp_i8((double)((f - (float)ih * s_hi) * inv_lo));
+                        sh_sum += ih; sl_sum += il;
+                        qh |= ((uint32_t)(uint8_t)(int8_t)ih) << (8 * b);
+                        ql |= ((uint32_t)(uint8_t)(int8_t)il) << (8 * b);
+                    }
+                    panel_h[(size_t)p * OOD_I8_NR + c] = (int32_t)qh;
+                    panel_l[(size_t)p * OOD_I8_NR + c] = (int32_t)ql;
+                }
+                cs_hi[jj] = sh_sum * 128;
+                cs_lo[jj] = sl_sum * 128;
+            }
+        }
+        return;
+    }
+#endif
+
+    for (int j = 0; j < nc_pad; j += OOD_I8_NR) {
+        int32_t *panel_h = pb_hi + (size_t)(j / OOD_I8_NR) * (size_t)k4 * OOD_I8_NR;
+        int32_t *panel_l = pb_lo + (size_t)(j / OOD_I8_NR) * (size_t)k4 * OOD_I8_NR;
+        for (int c = 0; c < OOD_I8_NR; c++) {
+            int jj = j + c;
+            if (jj >= nc) {
+                for (int p = 0; p < k4; p++) {
+                    panel_h[(size_t)p * OOD_I8_NR + c] = 0;
+                    panel_l[(size_t)p * OOD_I8_NR + c] = 0;
+                }
+                continue;
+            }
+            int32_t sh_sum = 0, sl_sum = 0;
+            for (int p = 0; p < k4; p++) {
+                int k0 = 4 * p;
+                uint32_t qh = 0u, ql = 0u;
+                for (int b = 0; b < 4; b++) {
+                    int kk = k0 + b;
+                    float f = 0.0f;
+                    if (kk < kc) {
+                        uint16_t h = (transB == OOD_GEMM_TRANS) ? B[(size_t)jj * ldb + kk] : B[(size_t)kk * ldb + jj];
+                        f = ood_fp16_to_f32_scalar(h);
+                    }
+                    int ih = ood_round_clamp_i8((double)(f * inv_hi));
+                    int il = ood_round_clamp_i8((double)((f - (float)ih * s_hi) * inv_lo));
+                    sh_sum += ih; sl_sum += il;
+                    qh |= ((uint32_t)(uint8_t)(int8_t)ih) << (8 * b);
+                    ql |= ((uint32_t)(uint8_t)(int8_t)il) << (8 * b);
+                }
+                panel_h[(size_t)p * OOD_I8_NR + c] = (int32_t)qh;
+                panel_l[(size_t)p * OOD_I8_NR + c] = (int32_t)ql;
+            }
+            cs_hi[jj] = sh_sum * 128;
+            cs_lo[jj] = sl_sum * 128;
+        }
+    }
+}
+
+/* Register-fused FP16 -> XOR-0x80 VNNI-packed A panel [mc x kc] directly into (pa_hi, pa_lo) */
+static void ood_stream_pack_A_f16_i8(
+    int mc, int kc, ood_gemm_trans_t transA,
+    const uint16_t *A, int lda,
+    int32_t *pa_hi, int32_t *pa_lo,
+    float *out_sa_hi, float *out_sa_lo
+) {
+    int k_pad = (kc + 3) & ~3;
+    int k4 = k_pad / 4;
+    float amax = 0.0f;
+#if defined(__AVX512F__) && defined(__F16C__)
+    __m512 vmax = _mm512_setzero_ps();
+    __m512i smask = _mm512_set1_epi32(0x7fffffff);
+    if (transA == OOD_GEMM_NO_TRANS) {
+        for (int i = 0; i < mc; i++) {
+            const uint16_t *row = A + (size_t)i * lda;
+            int k = 0;
+            for (; k + 16 <= kc; k += 16) {
+                __m512 v = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(row + k)));
+                vmax = _mm512_max_ps(vmax, _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(v), smask)));
+            }
+            for (; k < kc; k++) { float a = ood_fp16_to_f32_scalar(row[k]); if (a < 0.0f) a = -a; if (a > amax) amax = a; }
+        }
+    } else {
+        for (int k = 0; k < kc; k++) {
+            const uint16_t *row = A + (size_t)k * lda;
+            int i = 0;
+            for (; i + 16 <= mc; i += 16) {
+                __m512 v = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(row + i)));
+                vmax = _mm512_max_ps(vmax, _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(v), smask)));
+            }
+            for (; i < mc; i++) { float a = ood_fp16_to_f32_scalar(row[i]); if (a < 0.0f) a = -a; if (a > amax) amax = a; }
+        }
+    }
+    float vmx = _mm512_reduce_max_ps(vmax);
+    if (vmx > amax) amax = vmx;
+#else
+    if (transA == OOD_GEMM_NO_TRANS) {
+        for (int i = 0; i < mc; i++) {
+            const uint16_t *row = A + (size_t)i * lda;
+            for (int k = 0; k < kc; k++) { float a = ood_fp16_to_f32_scalar(row[k]); if (a < 0.0f) a = -a; if (a > amax) amax = a; }
+        }
+    } else {
+        for (int k = 0; k < kc; k++) {
+            const uint16_t *row = A + (size_t)k * lda;
+            for (int i = 0; i < mc; i++) { float a = ood_fp16_to_f32_scalar(row[i]); if (a < 0.0f) a = -a; if (a > amax) amax = a; }
+        }
+    }
+#endif
+
+    int mc_pad = (mc + OOD_I8_MR - 1) & ~(OOD_I8_MR - 1);
+    if (amax < 1e-12f) {
+        size_t nwords = (size_t)mc_pad * (size_t)k4;
+        for (size_t w = 0; w < nwords; w++) { pa_hi[w] = (int32_t)0x80808080u; pa_lo[w] = (int32_t)0x80808080u; }
+        *out_sa_hi = 0.0f;
+        *out_sa_lo = 0.0f;
+        return;
+    }
+
+    float s_hi   = amax / 127.0f;
+    float inv_hi = 127.0f / amax;
+    float s_lo   = s_hi / 128.0f;
+    float inv_lo = 128.0f / s_hi;
+    *out_sa_hi = s_hi;
+    *out_sa_lo = s_lo;
+
+    for (int i = 0; i < mc; i += OOD_I8_MR) {
+        int mr = (mc - i < OOD_I8_MR) ? (mc - i) : OOD_I8_MR;
+        int32_t *dh = pa_hi + (size_t)(i / OOD_I8_MR) * (size_t)k4 * OOD_I8_MR;
+        int32_t *dl = pa_lo + (size_t)(i / OOD_I8_MR) * (size_t)k4 * OOD_I8_MR;
+#if defined(__AVX512F__) && defined(__F16C__)
+        if (transA == OOD_GEMM_NO_TRANS) {
+            __m512 vinv_hi = _mm512_set1_ps(inv_hi);
+            __m512 vs_hi   = _mm512_set1_ps(s_hi);
+            __m512 vinv_lo = _mm512_set1_ps(inv_lo);
+            __m512 vmin_c  = _mm512_set1_ps(-127.0f);
+            __m512 vmax_c  = _mm512_set1_ps(127.0f);
+            __m128i vxor80 = _mm_set1_epi32((int)0x80808080u);
+            for (int r = 0; r < mr; r++) {
+                const uint16_t *arow = A + (size_t)(i + r) * lda;
+                int k = 0;
+                for (; k + 16 <= kc; k += 16) {
+                    int p0 = k / 4;
+                    __m512 v = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(arow + k)));
+                    __m512i qhi = _mm512_cvtps_epi32(_mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(v, vinv_hi), vmin_c), vmax_c));
+                    uint32_t w[4]; _mm_storeu_si128((__m128i *)w, _mm_xor_si128(_mm512_cvtepi32_epi8(qhi), vxor80));
+                    dh[(size_t)(p0 + 0) * OOD_I8_MR + r] = (int32_t)w[0];
+                    dh[(size_t)(p0 + 1) * OOD_I8_MR + r] = (int32_t)w[1];
+                    dh[(size_t)(p0 + 2) * OOD_I8_MR + r] = (int32_t)w[2];
+                    dh[(size_t)(p0 + 3) * OOD_I8_MR + r] = (int32_t)w[3];
+                    __m512 rem = _mm512_fnmadd_ps(_mm512_cvtepi32_ps(qhi), vs_hi, v);
+                    __m512i qli = _mm512_cvtps_epi32(_mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(rem, vinv_lo), vmin_c), vmax_c));
+                    uint32_t wl[4]; _mm_storeu_si128((__m128i *)wl, _mm_xor_si128(_mm512_cvtepi32_epi8(qli), vxor80));
+                    dl[(size_t)(p0 + 0) * OOD_I8_MR + r] = (int32_t)wl[0];
+                    dl[(size_t)(p0 + 1) * OOD_I8_MR + r] = (int32_t)wl[1];
+                    dl[(size_t)(p0 + 2) * OOD_I8_MR + r] = (int32_t)wl[2];
+                    dl[(size_t)(p0 + 3) * OOD_I8_MR + r] = (int32_t)wl[3];
+                }
+                for (int p = k / 4; p < k4; p++) {
+                    int k0 = 4 * p;
+                    uint32_t qh = 0u, ql = 0u;
+                    for (int b = 0; b < 4; b++) {
+                        int kk = k0 + b;
+                        if (kk < kc) {
+                            float f = ood_fp16_to_f32_scalar(arow[kk]);
+                            int ih = ood_round_clamp_i8((double)(f * inv_hi));
+                            int il = ood_round_clamp_i8((double)((f - (float)ih * s_hi) * inv_lo));
+                            qh |= ((uint32_t)(uint8_t)((int8_t)ih ^ (int8_t)0x80)) << (8 * b);
+                            ql |= ((uint32_t)(uint8_t)((int8_t)il ^ (int8_t)0x80)) << (8 * b);
+                        } else {
+                            qh |= 0x80u << (8 * b); ql |= 0x80u << (8 * b);
+                        }
+                    }
+                    dh[(size_t)p * OOD_I8_MR + r] = (int32_t)qh;
+                    dl[(size_t)p * OOD_I8_MR + r] = (int32_t)ql;
+                }
+            }
+            if (mr < OOD_I8_MR) {
+                for (int p = 0; p < k4; p++) {
+                    for (int r = mr; r < OOD_I8_MR; r++) {
+                        dh[(size_t)p * OOD_I8_MR + r] = (int32_t)0x80808080u;
+                        dl[(size_t)p * OOD_I8_MR + r] = (int32_t)0x80808080u;
+                    }
+                }
+            }
+            continue;
+        } else if (transA == OOD_GEMM_TRANS && mr == OOD_I8_MR) {
+            __m256 vinv_hi = _mm256_set1_ps(inv_hi);
+            __m256 vs_hi   = _mm256_set1_ps(s_hi);
+            __m256 vinv_lo = _mm256_set1_ps(inv_lo);
+            __m256 vmin_c  = _mm256_set1_ps(-127.0f);
+            __m256 vmax_c  = _mm256_set1_ps(127.0f);
+            __m256i vmask8 = _mm256_set1_epi32(0xFF);
+            __m256i vxor80 = _mm256_set1_epi32((int)0x80808080u);
+            for (int p = 0; p < k4; p++) {
+                int k0 = 4 * p;
+                __m256 f0 = (k0 + 0 < kc) ? _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(A + (size_t)(k0 + 0) * lda + i))) : _mm256_setzero_ps();
+                __m256 f1 = (k0 + 1 < kc) ? _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(A + (size_t)(k0 + 1) * lda + i))) : _mm256_setzero_ps();
+                __m256 f2 = (k0 + 2 < kc) ? _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(A + (size_t)(k0 + 2) * lda + i))) : _mm256_setzero_ps();
+                __m256 f3 = (k0 + 3 < kc) ? _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(A + (size_t)(k0 + 3) * lda + i))) : _mm256_setzero_ps();
+                __m256i q0 = _mm256_cvtps_epi32(_mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(f0, vinv_hi), vmin_c), vmax_c));
+                __m256i q1 = _mm256_cvtps_epi32(_mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(f1, vinv_hi), vmin_c), vmax_c));
+                __m256i q2 = _mm256_cvtps_epi32(_mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(f2, vinv_hi), vmin_c), vmax_c));
+                __m256i q3 = _mm256_cvtps_epi32(_mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(f3, vinv_hi), vmin_c), vmax_c));
+                __m256i qh = _mm256_xor_si256(_mm256_or_si256(
+                    _mm256_or_si256(_mm256_and_si256(q0, vmask8), _mm256_slli_epi32(_mm256_and_si256(q1, vmask8), 8)),
+                    _mm256_or_si256(_mm256_slli_epi32(_mm256_and_si256(q2, vmask8), 16), _mm256_slli_epi32(_mm256_and_si256(q3, vmask8), 24))), vxor80);
+                _mm256_storeu_si256((__m256i *)(dh + (size_t)p * OOD_I8_MR), qh);
+                __m256i l0 = _mm256_cvtps_epi32(_mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(_mm256_fnmadd_ps(_mm256_cvtepi32_ps(q0), vs_hi, f0), vinv_lo), vmin_c), vmax_c));
+                __m256i l1 = _mm256_cvtps_epi32(_mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(_mm256_fnmadd_ps(_mm256_cvtepi32_ps(q1), vs_hi, f1), vinv_lo), vmin_c), vmax_c));
+                __m256i l2 = _mm256_cvtps_epi32(_mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(_mm256_fnmadd_ps(_mm256_cvtepi32_ps(q2), vs_hi, f2), vinv_lo), vmin_c), vmax_c));
+                __m256i l3 = _mm256_cvtps_epi32(_mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(_mm256_fnmadd_ps(_mm256_cvtepi32_ps(q3), vs_hi, f3), vinv_lo), vmin_c), vmax_c));
+                __m256i ql = _mm256_xor_si256(_mm256_or_si256(
+                    _mm256_or_si256(_mm256_and_si256(l0, vmask8), _mm256_slli_epi32(_mm256_and_si256(l1, vmask8), 8)),
+                    _mm256_or_si256(_mm256_slli_epi32(_mm256_and_si256(l2, vmask8), 16), _mm256_slli_epi32(_mm256_and_si256(l3, vmask8), 24))), vxor80);
+                _mm256_storeu_si256((__m256i *)(dl + (size_t)p * OOD_I8_MR), ql);
+            }
+            continue;
+        }
+#endif
+        for (int p = 0; p < k4; p++) {
+            int k0 = 4 * p;
+            for (int r = 0; r < mr; r++) {
+                uint32_t qh = 0u, ql = 0u;
+                for (int b = 0; b < 4; b++) {
+                    int kk = k0 + b;
+                    if (kk < kc) {
+                        uint16_t h = (transA == OOD_GEMM_NO_TRANS) ? A[(size_t)(i + r) * lda + kk] : A[(size_t)kk * lda + (i + r)];
+                        float f = ood_fp16_to_f32_scalar(h);
+                        int ih = ood_round_clamp_i8((double)(f * inv_hi));
+                        int il = ood_round_clamp_i8((double)((f - (float)ih * s_hi) * inv_lo));
+                        qh |= ((uint32_t)(uint8_t)((int8_t)ih ^ (int8_t)0x80)) << (8 * b);
+                        ql |= ((uint32_t)(uint8_t)((int8_t)il ^ (int8_t)0x80)) << (8 * b);
+                    } else {
+                        qh |= 0x80u << (8 * b); ql |= 0x80u << (8 * b);
+                    }
+                }
+                dh[r] = (int32_t)qh; dl[r] = (int32_t)ql;
+            }
+            for (int r = mr; r < OOD_I8_MR; r++) {
+                dh[r] = (int32_t)0x80808080u; dl[r] = (int32_t)0x80808080u;
+            }
+            dh += OOD_I8_MR; dl += OOD_I8_MR;
+        }
+    }
+}
+
 typedef struct {
     ood_gemm_trans_t transA, transB;
     int M, N, K;
     float alpha, beta;
-    const float *A; int lda;
-    const float *B; int ldb;
+    const void *A; int lda;
+    const void *B; int ldb;
     float *C; int ldc;
     int nc_step;
     int dual;
+    int is_f16;
 } ood_si8_stream_ctx_t;
 
 static void ood_si8_stream_worker(uint32_t wid, size_t begin, size_t end, void *vctx) {
@@ -3898,22 +4466,43 @@ static void ood_si8_stream_worker(uint32_t wid, size_t begin, size_t end, void *
             int k4 = ((kc + 3) & ~3) / 4;
             float k_beta = (k0 == 0) ? g->beta : 1.0f;
 
-            const float *Bsub = (g->transB == OOD_GEMM_NO_TRANS)
-                ? (g->B + (size_t)k0 * g->ldb + j0)
-                : (g->B + (size_t)j0 * g->ldb + k0);
             float sb_hi = 0.0f, sb_lo = 0.0f;
-            ood_stream_pack_B_f32_i8(kc, nc, g->transB, Bsub, g->ldb, g->dual,
-                                     tls->pb_hi, tls->pb_lo, tls->cs_hi, tls->cs_lo,
-                                     &sb_hi, &sb_lo);
+            if (!g->is_f16) {
+                const float *Bf = (const float *)g->B;
+                const float *Bsub = (g->transB == OOD_GEMM_NO_TRANS)
+                    ? (Bf + (size_t)k0 * g->ldb + j0)
+                    : (Bf + (size_t)j0 * g->ldb + k0);
+                ood_stream_pack_B_f32_i8(kc, nc, g->transB, Bsub, g->ldb, g->dual,
+                                         tls->pb_hi, tls->pb_lo, tls->cs_hi, tls->cs_lo,
+                                         &sb_hi, &sb_lo);
+            } else {
+                const uint16_t *Bh = (const uint16_t *)g->B;
+                const uint16_t *Bsub = (g->transB == OOD_GEMM_NO_TRANS)
+                    ? (Bh + (size_t)k0 * g->ldb + j0)
+                    : (Bh + (size_t)j0 * g->ldb + k0);
+                ood_stream_pack_B_f16_i8(kc, nc, g->transB, Bsub, g->ldb,
+                                         tls->pb_hi, tls->pb_lo, tls->cs_hi, tls->cs_lo,
+                                         &sb_hi, &sb_lo);
+            }
 
             for (int i0 = 0; i0 < g->M; i0 += OOD_SI8_MC) {
                 int mc = (g->M - i0 < OOD_SI8_MC) ? (g->M - i0) : OOD_SI8_MC;
-                const float *Asub = (g->transA == OOD_GEMM_NO_TRANS)
-                    ? (g->A + (size_t)i0 * g->lda + k0)
-                    : (g->A + (size_t)k0 * g->lda + i0);
                 float sa_hi = 0.0f, sa_lo = 0.0f;
-                ood_stream_pack_A_f32_i8(mc, kc, g->transA, Asub, g->lda, g->dual,
-                                         tls->pa_hi, tls->pa_lo, &sa_hi, &sa_lo);
+                if (!g->is_f16) {
+                    const float *Af = (const float *)g->A;
+                    const float *Asub = (g->transA == OOD_GEMM_NO_TRANS)
+                        ? (Af + (size_t)i0 * g->lda + k0)
+                        : (Af + (size_t)k0 * g->lda + i0);
+                    ood_stream_pack_A_f32_i8(mc, kc, g->transA, Asub, g->lda, g->dual,
+                                             tls->pa_hi, tls->pa_lo, &sa_hi, &sa_lo);
+                } else {
+                    const uint16_t *Ah = (const uint16_t *)g->A;
+                    const uint16_t *Asub = (g->transA == OOD_GEMM_NO_TRANS)
+                        ? (Ah + (size_t)i0 * g->lda + k0)
+                        : (Ah + (size_t)k0 * g->lda + i0);
+                    ood_stream_pack_A_f16_i8(mc, kc, g->transA, Asub, g->lda,
+                                             tls->pa_hi, tls->pa_lo, &sa_hi, &sa_lo);
+                }
                 float s_hh = sa_hi * sb_hi * g->alpha;
                 float s_hl = sa_hi * sb_lo * g->alpha;
 
@@ -3937,8 +4526,11 @@ static void ood_si8_stream_worker(uint32_t wid, size_t begin, size_t end, void *
                                                       pb_h, pb_l, cs_h, cs_l,
                                                       s_hh, s_hl, k_beta, cptr, g->ldc, mr, nr);
                         }
+#elif defined(__aarch64__) && (defined(__ARM_FEATURE_MATMUL_INT8) || defined(__ARM_FEATURE_DOTPROD))
+                        uk_arm64_i8_f32_8x32(k4, g->dual, tls->pa_hi + a_off, tls->pa_lo + a_off,
+                                             pb_h, pb_l, cs_h, cs_l,
+                                             s_hh, s_hl, k_beta, NULL, NULL, cptr, g->ldc, mr, nr);
 #else
-                        /* Portable fallback for non-AVX512VNNI hosts */
                         for (int r = 0; r < mr; r++) {
                             for (int c = 0; c < nr; c++) {
                                 int32_t acc_hh = -cs_h[c], acc_hl = 0;
@@ -3975,16 +4567,13 @@ static void ood_si8_stream_worker(uint32_t wid, size_t begin, size_t end, void *
     }
 }
 
-void ood_gemm_f32_dual_i8_stream(
+static void ood_gemm_stream_dispatch(
     ood_cpu_pool_t *pool,
     ood_gemm_trans_t transA, ood_gemm_trans_t transB,
     int M, int N, int K,
-    float alpha,
-    const float *A, int lda,
-    const float *B, int ldb,
-    float beta,
-    float *C, int ldc,
-    int dual
+    float alpha, const void *A, int lda, const void *B, int ldb,
+    float beta, float *C, int ldc,
+    int dual, int is_f16
 ) {
     if (M <= 0 || N <= 0) return;
     if (K <= 0 || alpha == 0.0f) {
@@ -4004,7 +4593,7 @@ void ood_gemm_f32_dual_i8_stream(
         .M = M, .N = N, .K = K,
         .alpha = alpha, .beta = beta,
         .A = A, .lda = lda, .B = B, .ldb = ldb, .C = C, .ldc = ldc,
-        .nc_step = nc_step, .dual = dual
+        .nc_step = nc_step, .dual = dual, .is_f16 = is_f16
     };
     if (pool && nt >= 2u && n_ntiles >= 2u) {
         ood_dispatch_opts_t dopts = { .policy = OOD_POLICY_STEAL, .grain_size = 1, .expected_skew = 0 };
@@ -4012,4 +4601,31 @@ void ood_gemm_f32_dual_i8_stream(
     } else {
         ood_si8_stream_worker(0, 0, n_ntiles, &ctx);
     }
+}
+
+void ood_gemm_f32_dual_i8_stream(
+    ood_cpu_pool_t *pool,
+    ood_gemm_trans_t transA, ood_gemm_trans_t transB,
+    int M, int N, int K,
+    float alpha,
+    const float *A, int lda,
+    const float *B, int ldb,
+    float beta,
+    float *C, int ldc,
+    int dual
+) {
+    ood_gemm_stream_dispatch(pool, transA, transB, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc, dual, 0);
+}
+
+void ood_gemm_f16(
+    ood_cpu_pool_t *pool,
+    ood_gemm_trans_t transA, ood_gemm_trans_t transB,
+    int M, int N, int K,
+    float alpha,
+    const uint16_t *A_f16, int lda,
+    const uint16_t *B_f16, int ldb,
+    float beta,
+    float *C_f32, int ldc
+) {
+    ood_gemm_stream_dispatch(pool, transA, transB, M, N, K, alpha, A_f16, lda, B_f16, ldb, beta, C_f32, ldc, 1, 1);
 }
