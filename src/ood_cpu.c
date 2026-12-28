@@ -615,8 +615,10 @@ ood_status_t ood_cpu_parallel_team(
     execute_worker_job(pool, 0);
 
     if (getpid() == pre_pid) {
+        uint32_t jspins = 0u;
         while (atomic_load_explicit(&pool->active_workers, memory_order_acquire) != 0) {
-            OOD_CPU_PAUSE();
+            if (++jspins > 1024u) { sched_yield(); jspins = 0u; }
+            else OOD_CPU_PAUSE();
         }
         ood_shm_budget_dec(pool->shm_budget);
         pthread_mutex_unlock(&pool->dispatch_lock);
@@ -766,8 +768,10 @@ ood_status_t ood_cpu_parallel_for_ex(
 
     /* Wait for active peer workers to complete */
     if (getpid() == pre_pid) {
+        uint32_t jspins = 0u;
         while (atomic_load_explicit(&pool->active_workers, memory_order_acquire) != 0) {
-            OOD_CPU_PAUSE();
+            if (++jspins > 1024u) { sched_yield(); jspins = 0u; }
+            else OOD_CPU_PAUSE();
         }
         ood_shm_budget_dec(pool->shm_budget);
         pthread_mutex_unlock(&pool->dispatch_lock);
@@ -858,7 +862,7 @@ void ood_wave_sync(ood_wave_t *w, uint32_t *local_sense) {
     } else {
         uint32_t spins = 0;
         while (atomic_load_explicit(&w->sense, memory_order_acquire) != next_sense) {
-            if (++spins > 4096u) {
+            if (++spins > 512u) {
                 sched_yield();
                 spins = 0;
             } else {

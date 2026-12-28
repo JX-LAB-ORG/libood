@@ -298,6 +298,20 @@ static inline void ood_rob_write(ood_rob_ctx_t *ctx, uint32_t obj_id, const void
     }
 }
 
+static inline uint32_t ood_disj_avail_cpus_(void) {
+    long hw = sysconf(_SC_NPROCESSORS_ONLN);
+    uint32_t n = (hw > 0) ? (uint32_t)hw : 1u;
+#if defined(__linux__) && defined(CPU_COUNT)
+    cpu_set_t cs;
+    CPU_ZERO(&cs);
+    if (sched_getaffinity(0, sizeof(cs), &cs) == 0) {
+        int cnt = CPU_COUNT(&cs);
+        if (cnt > 0 && (uint32_t)cnt < n) n = (uint32_t)cnt;
+    }
+#endif
+    return n;
+}
+
 typedef struct {
     ood_rob_t     *rob;
     uint64_t       epoch_start;
@@ -412,15 +426,17 @@ static void ood_rob_persistent_worker(uint32_t wid, uint32_t nslots, void *vctx)
     const uint32_t nt = pc->nt;
     uint32_t sense = 0;
 
+    /* Per-EU replicated epoch state: eliminates Slot-0-only serial stalls & 2 global barriers/epoch */
+    uint64_t e0         = pc->e0;
+    uint64_t elen       = pc->elen;
+    uint64_t cur_win    = pc->cur_win;
+    uint32_t gen        = pc->gen;
+    uint64_t epoch_base = pc->epoch_base;
+
     pc->slot_stats[wid].spec_ok  = 0;
     pc->slot_stats[wid].squashes = 0;
 
-    while (!pc->done) {
-        const uint64_t e0         = pc->e0;
-        const uint64_t elen       = pc->elen;
-        const uint64_t epoch_base = pc->epoch_base;
-        const uint32_t gen        = pc->gen;
-
+    while (e0 < pc->total_ops) {
         /* --- Phase 1: Zero-Lock, Zero-Atomic Parallel Speculation --- */
         ood_rob_udp_ctx_t uc = {
             .rob = rob, .epoch_start = e0, .epoch_len = elen, .nt = nt,
@@ -429,107 +445,98 @@ static void ood_rob_persistent_worker(uint32_t wid, uint32_t nslots, void *vctx)
         ood_rob_udp_phase1_worker(wid, 0, 0, &uc);
         ood_wave_sync(&pc->wave, &sense);
 
-        /* --- Phase 2 Prep (Slot 0): Causal-Free Set + Disjoint Conflict Component Clustering --- */
-        if (wid == 0u) {
-            uint64_t all_prev_w[OOD_ROB_BLOOM_WORDS];
-            uint64_t deferred_r[OOD_ROB_BLOOM_WORDS];
-            memset(all_prev_w, 0, sizeof(all_prev_w));
-            memset(deferred_r, 0, sizeof(deferred_r));
-            bool seen_overflow = false;
+        /* --- Local Replicated Bloom Clustering (zero Slot-0 stall, zero Barrier 2!) --- */
+        uint8_t local_par[OOD_ROB_MAX_WORKERS];
+        int32_t local_comp[OOD_ROB_MAX_WORKERS];
+        uint64_t all_prev_w[OOD_ROB_BLOOM_WORDS];
+        uint64_t deferred_r[OOD_ROB_BLOOM_WORDS];
+        uint64_t comp_rw[OOD_ROB_MAX_WORKERS][OOD_ROB_BLOOM_WORDS];
+        memset(all_prev_w, 0, sizeof(all_prev_w));
+        memset(deferred_r, 0, sizeof(deferred_r));
+        bool seen_overflow = false;
+        bool force_single_comp = false;
+        uint32_t comp_count = 0u;
 
-            /* Temporary connected-component RW bloom sets (max OOD_ROB_MAX_WORKERS, stack-safe for <=32 or static-sized) */
-            uint64_t comp_rw[OOD_ROB_MAX_WORKERS][OOD_ROB_BLOOM_WORDS];
-            uint32_t comp_count = 0u;
-            bool force_single_comp = false;
-
-            for (uint32_t w = 0u; w < nt; w++) {
-                ood_rob_worker_buf_t *wb = &rob->wbufs[w];
-                if (wb->pkt_count == 0) {
-                    pc->par_mask[w] = 1u;
-                    pc->comp_id[w]  = -1;
-                    continue;
+        for (uint32_t w = 0u; w < nt; w++) {
+            ood_rob_worker_buf_t *wb = &rob->wbufs[w];
+            if (wb->pkt_count == 0) {
+                local_par[w]  = 1u;
+                local_comp[w] = -1;
+                continue;
+            }
+            if (!seen_overflow && !wb->any_overflow &&
+                ood_rob_bloom_disjoint(all_prev_w, wb->r_bloom) &&
+                ood_rob_bloom_disjoint(all_prev_w, wb->w_bloom) &&
+                ood_rob_bloom_disjoint(deferred_r, wb->w_bloom)) {
+                local_par[w]  = 1u;
+                local_comp[w] = -1;
+            } else {
+                local_par[w] = 0u;
+                ood_rob_bloom_or(deferred_r, wb->r_bloom);
+                if (wb->any_overflow) {
+                    seen_overflow = true;
+                    force_single_comp = true;
                 }
-                if (!seen_overflow && !wb->any_overflow &&
-                    ood_rob_bloom_disjoint(all_prev_w, wb->r_bloom) &&
-                    ood_rob_bloom_disjoint(all_prev_w, wb->w_bloom) &&
-                    ood_rob_bloom_disjoint(deferred_r, wb->w_bloom)) {
-                    pc->par_mask[w] = 1u;
-                    pc->comp_id[w]  = -1;
-                } else {
-                    pc->par_mask[w] = 0u;
-                    ood_rob_bloom_or(deferred_r, wb->r_bloom);
-                    if (wb->any_overflow) {
-                        seen_overflow = true;
-                        force_single_comp = true;
-                    }
-
-                    /* Cluster deferred worker into disjoint causal connected component */
-                    uint64_t my_rw[OOD_ROB_BLOOM_WORDS];
-                    for (uint32_t b = 0u; b < OOD_ROB_BLOOM_WORDS; b++) {
-                        my_rw[b] = wb->r_bloom[b] | wb->w_bloom[b];
-                    }
-
-                    if (force_single_comp) {
-                        if (comp_count == 0u) {
-                            memcpy(comp_rw[0], my_rw, sizeof(my_rw));
-                            comp_count = 1u;
-                        } else {
-                            ood_rob_bloom_or(comp_rw[0], my_rw);
-                            for (uint32_t u = 0u; u < w; u++) {
-                                if (pc->comp_id[u] > 0) pc->comp_id[u] = 0;
-                            }
-                            for (uint32_t c = 1u; c < comp_count; c++) {
-                                ood_rob_bloom_or(comp_rw[0], comp_rw[c]);
-                            }
-                            comp_count = 1u;
-                        }
-                        pc->comp_id[w] = 0;
+                uint64_t my_rw[OOD_ROB_BLOOM_WORDS];
+                for (uint32_t b = 0u; b < OOD_ROB_BLOOM_WORDS; b++) {
+                    my_rw[b] = wb->r_bloom[b] | wb->w_bloom[b];
+                }
+                if (force_single_comp) {
+                    if (comp_count == 0u) {
+                        memcpy(comp_rw[0], my_rw, sizeof(my_rw));
+                        comp_count = 1u;
                     } else {
-                        int32_t target_c = -1;
-                        for (uint32_t c = 0u; c < comp_count; c++) {
-                            if (!ood_rob_bloom_disjoint(comp_rw[c], my_rw)) {
-                                if (target_c < 0) {
-                                    target_c = (int32_t)c;
-                                    ood_rob_bloom_or(comp_rw[c], my_rw);
-                                } else {
-                                    /* Merge component c into target_c */
-                                    ood_rob_bloom_or(comp_rw[target_c], comp_rw[c]);
-                                    for (uint32_t u = 0u; u < w; u++) {
-                                        if (pc->comp_id[u] == (int32_t)c) pc->comp_id[u] = target_c;
-                                    }
-                                    memset(comp_rw[c], 0, sizeof(comp_rw[c]));
+                        ood_rob_bloom_or(comp_rw[0], my_rw);
+                        for (uint32_t u = 0u; u < w; u++) {
+                            if (local_comp[u] > 0) local_comp[u] = 0;
+                        }
+                        for (uint32_t c = 1u; c < comp_count; c++) {
+                            ood_rob_bloom_or(comp_rw[0], comp_rw[c]);
+                        }
+                        comp_count = 1u;
+                    }
+                    local_comp[w] = 0;
+                } else {
+                    int32_t target_c = -1;
+                    for (uint32_t c = 0u; c < comp_count; c++) {
+                        if (!ood_rob_bloom_disjoint(comp_rw[c], my_rw)) {
+                            if (target_c < 0) {
+                                target_c = (int32_t)c;
+                                ood_rob_bloom_or(comp_rw[c], my_rw);
+                            } else {
+                                ood_rob_bloom_or(comp_rw[target_c], comp_rw[c]);
+                                for (uint32_t u = 0u; u < w; u++) {
+                                    if (local_comp[u] == (int32_t)c) local_comp[u] = target_c;
                                 }
+                                memset(comp_rw[c], 0, sizeof(comp_rw[c]));
                             }
                         }
-                        if (target_c < 0) {
-                            target_c = (int32_t)comp_count;
-                            memcpy(comp_rw[comp_count], my_rw, sizeof(my_rw));
-                            comp_count++;
-                        }
-                        pc->comp_id[w] = target_c;
                     }
-                }
-                ood_rob_bloom_or(all_prev_w, wb->w_bloom);
-            }
-
-            /* Compact non-empty component IDs to [0..n_comps-1] */
-            int32_t remap[OOD_ROB_MAX_WORKERS];
-            for (uint32_t c = 0u; c < comp_count; c++) remap[c] = -1;
-            uint32_t dense_comps = 0u;
-            for (uint32_t w = 0u; w < nt; w++) {
-                int32_t cid = pc->comp_id[w];
-                if (cid >= 0) {
-                    if (remap[cid] < 0) remap[cid] = (int32_t)(dense_comps++);
-                    pc->comp_id[w] = remap[cid];
+                    if (target_c < 0) {
+                        target_c = (int32_t)comp_count;
+                        memcpy(comp_rw[comp_count], my_rw, sizeof(my_rw));
+                        comp_count++;
+                    }
+                    local_comp[w] = target_c;
                 }
             }
-            pc->n_comps = dense_comps;
+            ood_rob_bloom_or(all_prev_w, wb->w_bloom);
         }
-        ood_wave_sync(&pc->wave, &sense);
+
+        int32_t remap[OOD_ROB_MAX_WORKERS];
+        for (uint32_t c = 0u; c < comp_count; c++) remap[c] = -1;
+        uint32_t dense_comps = 0u;
+        for (uint32_t w = 0u; w < nt; w++) {
+            int32_t cid = local_comp[w];
+            if (cid >= 0) {
+                if (remap[cid] < 0) remap[cid] = (int32_t)(dense_comps++);
+                local_comp[w] = remap[cid];
+            }
+        }
 
         /* --- Phase 2a: All Causal-Free Workers Commit Concurrently in Place --- */
         pc->slot_stats[wid].epoch_squashes = 0;
-        if (pc->par_mask[wid]) {
+        if (local_par[wid]) {
             ood_rob_worker_buf_t *wb = &rob->wbufs[wid];
             ood_rob_pkt_t *pkts = wb->pkts;
             size_t cnt = wb->pkt_count;
@@ -549,90 +556,93 @@ static void ood_rob_persistent_worker(uint32_t wid, uint32_t nslots, void *vctx)
             }
             pc->slot_stats[wid].spec_ok += cnt;
         }
-        ood_wave_sync(&pc->wave, &sense);
 
-        /* --- Phase 2b: Independent Causal Conflict Components Replay IN PARALLEL --- */
-        if (wid < pc->n_comps) {
-            uint64_t local_sq = 0;
-            uint64_t local_ok = 0;
-            ood_rob_ctx_t replay_ctx = {
-                .rob = rob, .wbuf = NULL, .pkt = NULL,
-                .epoch_base = epoch_base, .prod_ver = 0, .gen = gen
-            };
-            for (uint32_t w = 0u; w < nt; w++) {
-                if (pc->comp_id[w] != (int32_t)wid) continue;
-                ood_rob_worker_buf_t *wb = &rob->wbufs[w];
-                ood_rob_pkt_t *pkts = wb->pkts;
-                size_t cnt = wb->pkt_count;
-                for (size_t i = 0; i < cnt; i++) {
-                    if (i + 8u < cnt && pkts[i + 8u].n_reads > 0) {
-                        uint32_t rid = pkts[i + 8u].reads[0].obj_id;
-                        __builtin_prefetch(&cver[rid], 0, 3);
-                    }
-                    ood_rob_pkt_t *p = &pkts[i];
-                    bool conflict = (p->overflow != 0);
-                    if (!conflict) {
-                        for (uint16_t r = 0; r < p->n_reads; r++) {
-                            if (ood_rob_cver_get(cver, p->reads[r].obj_id, epoch_base) != p->reads[r].seen_ver) {
-                                conflict = true;
-                                break;
+        /* --- Phase 2b: Only sync & replay when conflicts actually exist (zero-conflict epochs skip!) --- */
+        if (dense_comps > 0u) {
+            ood_wave_sync(&pc->wave, &sense);
+            if (wid < dense_comps) {
+                uint64_t local_sq = 0;
+                uint64_t local_ok = 0;
+                ood_rob_ctx_t replay_ctx = {
+                    .rob = rob, .wbuf = NULL, .pkt = NULL,
+                    .epoch_base = epoch_base, .prod_ver = 0, .gen = gen
+                };
+                for (uint32_t w = 0u; w < nt; w++) {
+                    if (local_comp[w] != (int32_t)wid) continue;
+                    ood_rob_worker_buf_t *wb = &rob->wbufs[w];
+                    ood_rob_pkt_t *pkts = wb->pkts;
+                    size_t cnt = wb->pkt_count;
+                    for (size_t i = 0; i < cnt; i++) {
+                        if (i + 8u < cnt && pkts[i + 8u].n_reads > 0) {
+                            uint32_t rid = pkts[i + 8u].reads[0].obj_id;
+                            __builtin_prefetch(&cver[rid], 0, 3);
+                        }
+                        ood_rob_pkt_t *p = &pkts[i];
+                        bool conflict = (p->overflow != 0);
+                        if (!conflict) {
+                            for (uint16_t r = 0; r < p->n_reads; r++) {
+                                if (ood_rob_cver_get(cver, p->reads[r].obj_id, epoch_base) != p->reads[r].seen_ver) {
+                                    conflict = true;
+                                    break;
+                                }
                             }
                         }
-                    }
-                    if (!conflict) {
-                        uint64_t pver = epoch_base | (uint64_t)(p->local_idx + 1u);
-                        for (uint16_t wr = 0; wr < p->n_writes; wr++) {
-                            uint32_t id = p->writes[wr].obj_id;
-                            memcpy(objs + (size_t)id * sz, p->writes[wr].data, sz);
-                            cver[id] = pver;
+                        if (!conflict) {
+                            uint64_t pver = epoch_base | (uint64_t)(p->local_idx + 1u);
+                            for (uint16_t wr = 0; wr < p->n_writes; wr++) {
+                                uint32_t id = p->writes[wr].obj_id;
+                                memcpy(objs + (size_t)id * sz, p->writes[wr].data, sz);
+                                cver[id] = pver;
+                            }
+                            local_ok++;
+                        } else {
+                            replay_ctx.prod_ver = epoch_base | (1ULL << 31) | (uint64_t)(p->local_idx + 1u);
+                            pc->op_fn(p->seq, &replay_ctx, pc->user_arg);
+                            local_sq++;
                         }
-                        local_ok++;
-                    } else {
-                        replay_ctx.prod_ver = epoch_base | (1ULL << 31) | (uint64_t)(p->local_idx + 1u);
-                        pc->op_fn(p->seq, &replay_ctx, pc->user_arg);
-                        local_sq++;
                     }
                 }
+                pc->slot_stats[wid].spec_ok        += local_ok;
+                pc->slot_stats[wid].squashes       += local_sq;
+                pc->slot_stats[wid].epoch_squashes  = local_sq;
             }
-            pc->slot_stats[wid].spec_ok        += local_ok;
-            pc->slot_stats[wid].squashes       += local_sq;
-            pc->slot_stats[wid].epoch_squashes  = local_sq;
         }
+
+        /* Single end-of-epoch sync: all writes & epoch_squashes visible before next epoch */
         ood_wave_sync(&pc->wave, &sense);
 
-        /* --- Advance Epoch & Never-Degrade Elastic Window (Slot 0) --- */
-        if (wid == 0u) {
-            uint64_t epoch_sq = 0;
-            for (uint32_t c = 0u; c < pc->n_comps; c++) {
-                epoch_sq += pc->slot_stats[c].epoch_squashes;
-            }
-            if (epoch_sq * 2u > elen) {
-                uint64_t nw = pc->cur_win >> 1;
-                pc->cur_win = (nw >= pc->min_win) ? nw : pc->min_win;
-            } else if (epoch_sq * 4u < elen && pc->cur_win < pc->epoch_win) {
-                uint64_t nw = pc->cur_win << 1;
-                pc->cur_win = (nw <= pc->epoch_win) ? nw : pc->epoch_win;
-            }
+        /* --- Local Replicated Epoch Advance (zero Slot-0 stall, zero Barrier 5!) --- */
+        uint64_t epoch_sq = 0;
+        for (uint32_t c = 0u; c < dense_comps; c++) {
+            epoch_sq += pc->slot_stats[c].epoch_squashes;
+        }
+        if (epoch_sq * 2u > elen) {
+            uint64_t nw = cur_win >> 1;
+            cur_win = (nw >= pc->min_win) ? nw : pc->min_win;
+        } else if (epoch_sq * 4u < elen && cur_win < pc->epoch_win) {
+            uint64_t nw = cur_win << 1;
+            cur_win = (nw <= pc->epoch_win) ? nw : pc->epoch_win;
+        }
 
-            pc->e0 += elen;
-            if (pc->e0 >= pc->total_ops) {
-                pc->done = 1u;
-            } else {
-                uint64_t rem = pc->total_ops - pc->e0;
-                pc->elen = (rem > pc->cur_win) ? pc->cur_win : rem;
-                rob->gen++;
-                if (rob->gen == 0) {
+        e0 += elen;
+        if (e0 < pc->total_ops) {
+            uint64_t rem = pc->total_ops - e0;
+            elen = (rem > cur_win) ? cur_win : rem;
+            gen++;
+            if (gen == 0u) {
+                /* Once per 2^32 epochs wraparound: zero causal_ver & local_gen cleanly */
+                if (wid == 0u) {
                     memset(rob->causal_ver, 0, (size_t)rob->num_objects * sizeof(uint64_t));
-                    for (uint32_t w = 0; w < nt; w++) {
-                        memset(rob->wbufs[w].local_gen, 0, (size_t)rob->num_objects * sizeof(uint32_t));
-                    }
-                    rob->gen = 1;
                 }
-                pc->gen        = rob->gen;
-                pc->epoch_base = ((uint64_t)rob->gen) << 32;
+                memset(rob->wbufs[wid].local_gen, 0, (size_t)rob->num_objects * sizeof(uint32_t));
+                gen = 1u;
+                ood_wave_sync(&pc->wave, &sense);
             }
+            epoch_base = ((uint64_t)gen) << 32;
         }
-        ood_wave_sync(&pc->wave, &sense);
+    }
+    if (wid == 0u) {
+        rob->gen = gen;
     }
 }
 
@@ -1296,19 +1306,28 @@ static inline void ood_rob_retire_barrier(ood_rob_ctx_t *ctx) {
         uint64_t h = atomic_load_explicit(&tc->retire_head, memory_order_acquire);
         if (h == my_seq) return;
 
-        /* 1. O(1) direct claim of retire_head (0..h-1 are DONE, so h never blocks in retire_barrier!) */
-        uint32_t hs = (uint32_t)(h & OOD_TOM_ROB_MASK);
-        uint32_t hgen = ood_tom_seq_gen_base_(tc->gen_base, h);
-        ood_tom_slot_t *hsl = &tc->slots[hs];
-        uint32_t hld = atomic_load_explicit(&hsl->lock_done, memory_order_acquire);
-        if ((hld & OOD_TOM_GEN_MASK) == hgen &&
-            (hld & (OOD_TOM_CLAIMED_BIT | OOD_TOM_DONE_BIT)) == 0u &&
-            atomic_load_explicit(&hsl->pending_deps, memory_order_acquire) == 0u) {
-            ood_tom_exec_and_wake(tc, h, ctx, ctx->tom_stk, ctx->tom_top);
-            spins = 0;
-            continue;
+        /* 1. Direct claim of retire_head or bounded earlier-seq ready slot [h .. min(my_seq, h+8))
+         *    Strictly s < my_seq -> provably deadlock-free, unblocks retire_head without stalling! */
+        bool helped = false;
+        uint64_t scan_end = (ctx->tom_depth == 0u && h + 8u < my_seq) ? (h + 8u) : (h + 1u);
+        if (scan_end > my_seq) scan_end = my_seq;
+        for (uint64_t s = h; s < scan_end; s++) {
+            uint32_t hs = (uint32_t)(s & OOD_TOM_ROB_MASK);
+            uint32_t hgen = ood_tom_seq_gen_base_(tc->gen_base, s);
+            ood_tom_slot_t *hsl = &tc->slots[hs];
+            uint32_t hld = atomic_load_explicit(&hsl->lock_done, memory_order_acquire);
+            if ((hld & OOD_TOM_GEN_MASK) == hgen &&
+                (hld & (OOD_TOM_CLAIMED_BIT | OOD_TOM_DONE_BIT)) == 0u &&
+                atomic_load_explicit(&hsl->pending_deps, memory_order_acquire) == 0u) {
+                ood_rob_ctx_t hctx = *ctx;
+                if (s > h) hctx.tom_depth = 1u;
+                ood_tom_exec_and_wake(tc, s, &hctx, ctx->tom_stk, ctx->tom_top);
+                spins = 0;
+                helped = true;
+                break;
+            }
         }
-
+        if (helped) continue;
 
         if (++spins > 2048u) { sched_yield(); spins = 0; }
         else ood_tom_pause_();
@@ -2346,20 +2365,6 @@ static void ood_mw_persistent_worker(uint32_t wid, uint32_t num_slots, void *vct
             }
         }
     }
-}
-
-static inline uint32_t ood_disj_avail_cpus_(void) {
-    long hw = sysconf(_SC_NPROCESSORS_ONLN);
-    uint32_t n = (hw > 0) ? (uint32_t)hw : 1u;
-#if defined(__linux__) && defined(CPU_COUNT)
-    cpu_set_t cs;
-    CPU_ZERO(&cs);
-    if (sched_getaffinity(0, sizeof(cs), &cs) == 0) {
-        int cnt = CPU_COUNT(&cs);
-        if (cnt > 0 && (uint32_t)cnt < n) n = (uint32_t)cnt;
-    }
-#endif
-    return n;
 }
 
 static inline void ood_disj_run_common_(ood_cpu_pool_t *pool, ood_rob_t *rob,
