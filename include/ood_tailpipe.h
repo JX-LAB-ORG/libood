@@ -26,6 +26,7 @@
 #include <string.h>
 #include <stdatomic.h>
 #include <pthread.h>
+#include <sched.h>
 
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
@@ -124,6 +125,7 @@ static void *NAME##_consumer_thread(void *arg) { \
     const size_t k = (LOOKAHEAD); \
     size_t tail = 0; \
     size_t cached_head = 0; \
+    uint32_t cspins = 0u; \
     for (;;) { \
         if (tail == cached_head) { \
             cached_head = atomic_load_explicit(&q->head, memory_order_acquire); \
@@ -132,11 +134,13 @@ static void *NAME##_consumer_thread(void *arg) { \
                     cached_head = atomic_load_explicit(&q->head, memory_order_acquire); \
                     if (tail == cached_head) break; \
                 } else { \
-                    OOD_TP_PAUSE(); \
+                    if (++cspins > 1024u) { sched_yield(); cspins = 0u; } \
+                    else { OOD_TP_PAUSE(); } \
                     continue; \
                 } \
             } \
         } \
+        cspins = 0u; \
         size_t avail = cached_head - tail; \
         size_t chunk = (avail > (BATCH)) ? (BATCH) : avail; \
         size_t warm = (chunk < k) ? chunk : k; \
@@ -186,10 +190,12 @@ static inline void NAME##_run_2c(size_t n, void *ctx) { \
         if (i + k < n) { \
             PREFETCH_HEAD(i + k, ctx); \
         } \
+        uint32_t pspins = 0u; \
         while ((head - cached_tail) >= (RING_CAP)) { \
             cached_tail = atomic_load_explicit(&q->tail, memory_order_acquire); \
             if ((head - cached_tail) >= (RING_CAP)) { \
-                OOD_TP_PAUSE(); \
+                if (++pspins > 1024u) { sched_yield(); pspins = 0u; } \
+                else { OOD_TP_PAUSE(); } \
             } \
         } \
         COMPUTE_HOT(i, &q->ring[head & mask], ctx); \

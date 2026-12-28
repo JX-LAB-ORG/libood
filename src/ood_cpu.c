@@ -180,7 +180,7 @@ struct ood_cpu_pool {
     pthread_t        *threads;
     ood_deque_t      *deques;
     ood_cluster_t    *clusters;
-    pthread_mutex_t   dispatch_lock;
+    _Alignas(OOD_CACHELINE_SIZE) _Atomic uint32_t dispatch_busy;
 
     /* Current dispatch state (read-only by workers after cluster epoch release) */
     ood_range_fn      cur_fn;
@@ -199,6 +199,25 @@ struct ood_cpu_pool {
     _Atomic uint64_t  stat_steal_hits;
     _Atomic uint64_t  stat_steals;
 };
+
+static inline bool ood_dispatch_try_acquire(ood_cpu_pool_t *pool) {
+    uint32_t expected = 0u;
+    return atomic_compare_exchange_strong_explicit(
+        &pool->dispatch_busy, &expected, 1u,
+        memory_order_acquire, memory_order_relaxed);
+}
+
+static inline void ood_dispatch_acquire_wait(ood_cpu_pool_t *pool) {
+    uint32_t spins = 0u;
+    while (!ood_dispatch_try_acquire(pool)) {
+        if (++spins > 1024u) { sched_yield(); spins = 0u; }
+        else OOD_CPU_PAUSE();
+    }
+}
+
+static inline void ood_dispatch_release(ood_cpu_pool_t *pool) {
+    atomic_store_explicit(&pool->dispatch_busy, 0u, memory_order_release);
+}
 
 typedef struct {
     ood_cpu_pool_t *pool;
@@ -352,7 +371,7 @@ static void *worker_main(void *arg) {
 static void ood_cpu_reinit_after_fork(ood_cpu_pool_t *pool) {
     pool->owner_pid = getpid();
     pool->fork_gen  = atomic_load_explicit(&g_ood_fork_gen, memory_order_relaxed);
-    pthread_mutex_init(&pool->dispatch_lock, NULL);
+    atomic_init(&pool->dispatch_busy, 0u);
     atomic_init(&pool->active_workers, 0);
     atomic_init(&pool->shutdown, false);
 
@@ -411,7 +430,7 @@ ood_cpu_pool_t *ood_cpu_create(const ood_cpu_config_t *cfg) {
     pool->spin_iters   = spins;
     pool->owner_pid    = getpid();
     pool->fork_gen     = atomic_load_explicit(&g_ood_fork_gen, memory_order_relaxed);
-    pthread_mutex_init(&pool->dispatch_lock, NULL);
+    atomic_init(&pool->dispatch_busy, 0u);
     void *shm = mmap(NULL, sizeof(ood_shm_budget_t), PROT_READ | PROT_WRITE,
                      MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     if (shm != MAP_FAILED) {
@@ -431,7 +450,6 @@ ood_cpu_pool_t *ood_cpu_create(const ood_cpu_config_t *cfg) {
     size_t cl_bytes = ((size_t)ncl * sizeof(ood_cluster_t) + OOD_CACHELINE_SIZE - 1u) & ~(size_t)(OOD_CACHELINE_SIZE - 1u);
     pool->clusters = (ood_cluster_t *)aligned_alloc(OOD_CACHELINE_SIZE, cl_bytes);
     if (!pool->clusters) {
-        pthread_mutex_destroy(&pool->dispatch_lock);
         if (pool->shm_budget) munmap(pool->shm_budget, sizeof(ood_shm_budget_t));
         free(pool);
         return NULL;
@@ -451,7 +469,6 @@ ood_cpu_pool_t *ood_cpu_create(const ood_cpu_config_t *cfg) {
             pthread_cond_destroy(&pool->clusters[c].wake_cv);
             pthread_mutex_destroy(&pool->clusters[c].wake_mtx);
         }
-        pthread_mutex_destroy(&pool->dispatch_lock);
         if (pool->shm_budget) munmap(pool->shm_budget, sizeof(ood_shm_budget_t));
         free(pool->clusters);
         free(pool);
@@ -465,8 +482,7 @@ ood_cpu_pool_t *ood_cpu_create(const ood_cpu_config_t *cfg) {
                 pthread_cond_destroy(&pool->clusters[c].wake_cv);
                 pthread_mutex_destroy(&pool->clusters[c].wake_mtx);
             }
-            pthread_mutex_destroy(&pool->dispatch_lock);
-            if (pool->shm_budget) munmap(pool->shm_budget, sizeof(ood_shm_budget_t));
+                if (pool->shm_budget) munmap(pool->shm_budget, sizeof(ood_shm_budget_t));
             free(pool->clusters);
             free(pool);
             return NULL;
@@ -482,8 +498,7 @@ ood_cpu_pool_t *ood_cpu_create(const ood_cpu_config_t *cfg) {
                 pthread_cond_destroy(&pool->clusters[c].wake_cv);
                 pthread_mutex_destroy(&pool->clusters[c].wake_mtx);
             }
-            pthread_mutex_destroy(&pool->dispatch_lock);
-            if (pool->shm_budget) munmap(pool->shm_budget, sizeof(ood_shm_budget_t));
+                if (pool->shm_budget) munmap(pool->shm_budget, sizeof(ood_shm_budget_t));
             free(pool->clusters);
             free(pool);
             return NULL;
@@ -526,7 +541,6 @@ void ood_cpu_destroy(ood_cpu_pool_t *pool) {
             pthread_cond_destroy(&pool->clusters[c].wake_cv);
             pthread_mutex_destroy(&pool->clusters[c].wake_mtx);
         }
-        pthread_mutex_destroy(&pool->dispatch_lock);
     }
     free(pool->threads);
     for (uint32_t i = 0; i < pool->alloc_deques; i++) {
@@ -568,7 +582,7 @@ ood_status_t ood_cpu_parallel_team(
         return OOD_OK;
     }
 
-    pthread_mutex_lock(&pool->dispatch_lock);
+    ood_dispatch_acquire_wait(pool);
     uint32_t nt = (nthreads > 0 && nthreads <= pool->num_threads) ? nthreads : pool->num_threads;
     atomic_fetch_add_explicit(&pool->stat_dispatches, 1, memory_order_relaxed);
     atomic_fetch_add_explicit(&pool->stat_static_hits, 1, memory_order_relaxed);
@@ -585,9 +599,9 @@ ood_status_t ood_cpu_parallel_team(
         t_ood_in_pool = prev_pool;
         if (getpid() == pre_pid) {
             ood_shm_budget_dec(pool->shm_budget);
-            pthread_mutex_unlock(&pool->dispatch_lock);
+            ood_dispatch_release(pool);
         } else {
-            pthread_mutex_init(&pool->dispatch_lock, NULL);
+            atomic_init(&pool->dispatch_busy, 0u);
         }
         return OOD_OK;
     }
@@ -621,9 +635,9 @@ ood_status_t ood_cpu_parallel_team(
             else OOD_CPU_PAUSE();
         }
         ood_shm_budget_dec(pool->shm_budget);
-        pthread_mutex_unlock(&pool->dispatch_lock);
+        ood_dispatch_release(pool);
     } else {
-        pthread_mutex_init(&pool->dispatch_lock, NULL);
+        atomic_init(&pool->dispatch_busy, 0u);
     }
     return OOD_OK;
 }
@@ -649,7 +663,18 @@ ood_status_t ood_cpu_parallel_for_ex(
         return OOD_OK;
     }
 
-    pthread_mutex_lock(&pool->dispatch_lock);
+    if (!ood_dispatch_try_acquire(pool)) {
+        /* Pool EUs are already saturated by another active dispatch:
+         * execute inline immediately on caller core (zero mutex blocking). */
+        atomic_fetch_add_explicit(&pool->stat_dispatches, 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&pool->stat_static_hits, 1, memory_order_relaxed);
+        ood_cpu_pool_t *prev_pool = t_ood_in_pool;
+        t_ood_in_pool = pool;
+        fn(0, 0, count, user_ctx);
+        if (epilogue) epilogue(0, user_ctx);
+        t_ood_in_pool = prev_pool;
+        return OOD_OK;
+    }
     ood_policy_t policy = opts ? opts->policy : OOD_POLICY_AUTO;
     size_t grain = (opts && opts->grain_size > 0) ? opts->grain_size : 0;
     uint32_t skew = opts ? opts->expected_skew : 1;
@@ -690,9 +715,9 @@ ood_status_t ood_cpu_parallel_for_ex(
             t_ood_in_pool = prev_pool;
             if (getpid() == pre_pid) {
                 ood_shm_budget_dec(pool->shm_budget);
-                pthread_mutex_unlock(&pool->dispatch_lock);
+                ood_dispatch_release(pool);
             } else {
-                pthread_mutex_init(&pool->dispatch_lock, NULL);
+                atomic_init(&pool->dispatch_busy, 0u);
             }
             return OOD_OK;
         }
@@ -774,9 +799,9 @@ ood_status_t ood_cpu_parallel_for_ex(
             else OOD_CPU_PAUSE();
         }
         ood_shm_budget_dec(pool->shm_budget);
-        pthread_mutex_unlock(&pool->dispatch_lock);
+        ood_dispatch_release(pool);
     } else {
-        pthread_mutex_init(&pool->dispatch_lock, NULL);
+        atomic_init(&pool->dispatch_busy, 0u);
     }
     return OOD_OK;
 }
@@ -816,7 +841,6 @@ typedef struct {
     uint32_t          num_slots;
 } ood_persist_trampoline_t;
 
-static void ood_persist_noop_epilogue(uint32_t wid, void *vctx) { (void)wid; (void)vctx; }
 static void ood_persist_trampoline(uint32_t wid, size_t begin, size_t end, void *vctx) {
     (void)wid;
     (void)end;
@@ -837,12 +861,7 @@ ood_status_t ood_cpu_launch_persistent(
     }
     uint32_t nt = ood_cpu_num_threads(pool);
     ood_persist_trampoline_t tramp = { fn, user_ctx, nt };
-    ood_dispatch_opts_t opts = {
-        .policy = OOD_POLICY_STATIC,
-        .grain_size = 1,
-        .expected_skew = 0
-    };
-    return ood_cpu_parallel_for_ex(pool, (size_t)nt, &opts, ood_persist_trampoline, ood_persist_noop_epilogue, &tramp);
+    return ood_cpu_parallel_team(pool, nt, ood_persist_trampoline, &tramp);
 }
 
 void ood_wave_init(ood_wave_t *w, uint32_t num_slots) {

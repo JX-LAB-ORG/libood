@@ -409,6 +409,7 @@ typedef struct {
         _Alignas(64) uint64_t spec_ok;
         uint64_t              squashes;
         uint64_t              epoch_squashes;
+        _Atomic uint32_t      commit_gen;
     } slot_stats[OOD_ROB_MAX_WORKERS];
 
     ood_wave_t     wave;
@@ -555,12 +556,33 @@ static void ood_rob_persistent_worker(uint32_t wid, uint32_t nslots, void *vctx)
                 }
             }
             pc->slot_stats[wid].spec_ok += cnt;
+            atomic_store_explicit(&pc->slot_stats[wid].commit_gen, gen, memory_order_release);
         }
 
-        /* --- Phase 2b: Only sync & replay when conflicts actually exist (zero-conflict epochs skip!) --- */
+        /* --- Phase 2b: Zero-Barrier Causal Component Replay (overlaps with Phase 2a!) --- */
         if (dense_comps > 0u) {
-            ood_wave_sync(&pc->wave, &sense);
             if (wid < dense_comps) {
+                /* Wait ONLY for earlier causal-free workers (w < max_w in my component)
+                 * instead of a global barrier across all EUs! */
+                uint32_t max_w = 0u;
+                for (uint32_t w = 0u; w < nt; w++) {
+                    if (local_comp[w] == (int32_t)wid) max_w = w;
+                }
+                for (uint32_t w = 0u; w < max_w; w++) {
+                    if (local_par[w] && rob->wbufs[w].pkt_count > 0u) {
+                        uint32_t cspins = 0u;
+                        while (atomic_load_explicit(&pc->slot_stats[w].commit_gen, memory_order_acquire) != gen) {
+                            if (++cspins > 512u) { sched_yield(); cspins = 0u; }
+                            else {
+#if defined(__x86_64__) || defined(_M_X64)
+                                __asm__ __volatile__("pause" ::: "memory");
+#elif defined(__aarch64__) || defined(__arm__)
+                                __asm__ __volatile__("yield" ::: "memory");
+#endif
+                            }
+                        }
+                    }
+                }
                 uint64_t local_sq = 0;
                 uint64_t local_ok = 0;
                 ood_rob_ctx_t replay_ctx = {
@@ -748,6 +770,9 @@ static inline void ood_rob_execute(ood_cpu_pool_t *pool, ood_rob_t *rob, uint64_
     pc->gen        = rob->gen;
     pc->epoch_base = ((uint64_t)rob->gen) << 32;
     pc->done       = (pc->e0 >= total_ops) ? 1u : 0u;
+    for (uint32_t w = 0u; w < nt; w++) {
+        atomic_init(&pc->slot_stats[w].commit_gen, 0u);
+    }
     ood_wave_init(&pc->wave, nt);
 
     /* SINGLE Persistent Big-CPU Launch for the entire sequential stream! */
