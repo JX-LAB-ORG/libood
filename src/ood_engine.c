@@ -873,6 +873,9 @@ static void __attribute__((used, noreturn)) ood_engine_main(int argc, char **arg
         } else if (strncmp(argv[argi], "--fakecpu=", 10) == 0) {
             setenv("OOD_FAKE_CPU", argv[argi] + 10, 1);
             argi++;
+        } else if (strcmp(argv[argi], "--raw-cpus") == 0) {
+            setenv("OOD_FAKE_CPU", "0", 1);
+            argi++;
         } else if (strcmp(argv[argi], "--fakegpu") == 0) {
             setenv("OOD_FAKE_GPU", "1", 1);
             argi++;
@@ -896,7 +899,8 @@ static void __attribute__((used, noreturn)) ood_engine_main(int argc, char **arg
                    "  --shell, -s         Start an interactive libood-accelerated shell\n"
                    "  --threads=N         Set max worker threads\n"
                    "  --pin / --no-pin    Enable or disable SMT core pinning\n"
-                   "  --fakecpu[=N]       Virtualize reported CPU core count\n"
+                   "  --fakecpu[=N]       Virtualize reported CPU core count (default: 1 = Big-OoO; 0 = raw)\n"
+                   "  --raw-cpus          Expose real physical CPU count to guest (alias for --fakecpu=0)\n"
                    "  --fakegpu[=N]       Virtualize GPU/BLAS library discovery\n"
                    "  --gemm=MODE         Set GEMM acceleration mode (0=fp32,1=auto,2=dual_i8,3=q4)\n"
                    "  --verbose, -v       Print engine telemetry on stderr\n"
@@ -1001,7 +1005,7 @@ static void __attribute__((used, noreturn)) ood_engine_main(int argc, char **arg
                     (p_env && p_env[0] == '1') ? "ON" : "OFF",
                     (g_env && g_env[0]) ? g_env : "fp32",
                     (t_env && t_env[0]) ? t_env : "auto",
-                    (fc_env && fc_env[0]) ? fc_env : "0",
+                    (fc_env && fc_env[0]) ? fc_env : "1",
                     (fg_env && fg_env[0]) ? fg_env : "0",
                     uname, self_path);
             fflush(stderr);
@@ -1014,7 +1018,7 @@ static void __attribute__((used, noreturn)) ood_engine_main(int argc, char **arg
         fprintf(stderr,
                 "libood_engine.so v%d.%d.%d — Runnable Out-of-Order Execution Engine\n"
                 "Usage:\n"
-                "  %s [--shell] [--verbose] [--pin|--no-pin] [--threads=N] [--fakecpu=N] [--fakegpu=N] [--gemm=fp32|dual_i8|i8|q4] [--vk] [--version] [target_binary args...]\n",
+                "  %s [--shell] [--verbose] [--pin|--no-pin] [--threads=N] [--fakecpu=N|--raw-cpus] [--fakegpu=N] [--gemm=fp32|dual_i8|i8|q4] [--vk] [--version] [target_binary args...]\n",
                 OOD_VERSION_MAJOR, OOD_VERSION_MINOR, OOD_VERSION_PATCH,
                 argc > 0 ? argv[0] : "./libood_engine.so");
         _exit(1);

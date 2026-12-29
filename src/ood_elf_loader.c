@@ -276,7 +276,7 @@ typedef struct {
 static ood_loaded_elf_t  g_active_target;
 static int               g_loader_verbose = 0;
 static int               g_loader_pin_smt = 0;
-static uint32_t          g_fakecpu_n      = 0;
+static uint32_t          g_fakecpu_n      = 1; /* Big-OoO default: present 1 super-wide CPU to guest */
 static uint32_t          g_fakegpu_n      = 0;
 static int               g_fakegpu_cur    = 0;
 static int               g_gemm_mode      = 0; /* 0=fp32, 1=dual_i8, 2=pure_i8, 3=q4_0 */
@@ -1507,7 +1507,7 @@ static int ood_build_wrapped_argv(const char *target_path, char *const orig_argv
     static char fc_flag[32];
     static char fg_flag[32];
     static char th_flag[32];
-    if (g_fakecpu_n > 0) { snprintf(fc_flag, sizeof(fc_flag), "--fakecpu=%u", g_fakecpu_n); out_argv[k++] = fc_flag; }
+    snprintf(fc_flag, sizeof(fc_flag), "--fakecpu=%u", g_fakecpu_n); out_argv[k++] = fc_flag;
     if (g_fakegpu_n > 0) { snprintf(fg_flag, sizeof(fg_flag), "--fakegpu=%u", g_fakegpu_n); out_argv[k++] = fg_flag; }
     const char *env_th = getenv("OOD_ENGINE_THREADS");
     if (env_th && env_th[0]) { snprintf(th_flag, sizeof(th_flag), "--threads=%s", env_th); out_argv[k++] = th_flag; }
@@ -2521,7 +2521,12 @@ void __attribute__((noreturn)) ood_elf_load_and_jump(int target_argc, char **tar
     const char *env_pin = getenv("OOD_ENGINE_PIN");
     g_loader_pin_smt = (env_pin && env_pin[0] == '1') ? 1 : 0;
     const char *env_fc = getenv("OOD_FAKE_CPU");
-    if (env_fc && env_fc[0]) { int v = atoi(env_fc); if (v > 0) g_fakecpu_n = (uint32_t)v; }
+    if (env_fc && env_fc[0]) {
+        int v = atoi(env_fc);
+        g_fakecpu_n = (v > 0) ? (uint32_t)v : 0u; /* 0 = expose raw physical CPUs */
+    } else {
+        g_fakecpu_n = 1u; /* Big-OoO default: bind all physical cores underneath, present 1 CPU to guest */
+    }
     const char *env_fg = getenv("OOD_FAKE_GPU");
     if (env_fg && env_fg[0]) { int v = atoi(env_fg); if (v > 0) g_fakegpu_n = (uint32_t)v; }
     const char *env_gm = getenv("OOD_GEMM_MODE");
