@@ -1,11 +1,16 @@
 /*
- * libood - CPU Out-of-Order Engine (Chase-Lev Lock-Free Work-Stealing + Anti-Regression)
+ * libood - CPU Out-of-Order Engine ("One Big CPU" Unified EU Chassis)
+ *   - Process-wide unified Big-CPU pool (`ood_cpu_global`) with 1:1 CPU affinity takeover
+ *   - Per-EU IDLE/BUSY state machine for zero-blocking multi-submitter concurrency
+ *   - Chase-Lev Lock-Free Work-Stealing + Anti-Regression + Single-EU Async Offload
  */
 #ifndef LIBOOD_OOD_CPU_H
 #define LIBOOD_OOD_CPU_H
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdbool.h>
+#include <stdatomic.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -22,6 +27,18 @@ typedef void (*ood_epilogue_fn)(uint32_t worker_id, void *user_ctx);
 /* Persistent Big-CPU Execution Unit callback: runs once per slot for an entire multi-stage wave */
 typedef void (*ood_persistent_fn)(uint32_t slot_id, uint32_t num_slots, void *user_ctx);
 
+/* Single-EU asynchronous offload callback */
+typedef void (*ood_eu_fn)(void *user_ctx);
+
+/* Stack-allocatable handle for single-EU async offload (zero heap, zero pthread_create) */
+typedef struct {
+    ood_cpu_pool_t               *pool;
+    uint32_t                      eu_id;
+    _Alignas(64) _Atomic uint32_t done;
+    ood_eu_fn                     fn;
+    void                         *user_ctx;
+} ood_eu_task_t;
+
 /* Cache-line-aligned lock-free sense-reversing scoreboard for Persistent Big-CPU waves */
 typedef struct {
     _Alignas(64) uint32_t num_slots;
@@ -30,9 +47,9 @@ typedef struct {
 } ood_wave_t;
 
 typedef struct {
-    uint32_t     num_threads;      /* 0 = auto-detect online CPUs */
+    uint32_t     num_threads;      /* 0 = auto-detect available CPUs (sched_getaffinity) */
     uint32_t     deque_capacity;   /* Power of 2, 0 = default (4096 chunks per worker) */
-    uint32_t     spin_iters;       /* Spin before futex/cond yield, 0 = default (2000) */
+    uint32_t     spin_iters;       /* Spin before futex/cond yield, 0 = default (4000) */
 } ood_cpu_config_t;
 
 typedef struct {
@@ -48,10 +65,26 @@ typedef struct {
     uint64_t total_steals;
 } ood_cpu_stats_t;
 
+/* Process-wide unified Big-CPU pool (takes over all available CPUs 1:1, fork-safe singleton). */
+ood_cpu_pool_t *ood_cpu_global(void);
+
 ood_cpu_pool_t *ood_cpu_create(const ood_cpu_config_t *cfg);
 void            ood_cpu_destroy(ood_cpu_pool_t *pool);
 uint32_t        ood_cpu_num_threads(const ood_cpu_pool_t *pool);
 uint32_t        ood_cpu_available_threads(const ood_cpu_pool_t *pool);
+
+/*
+ * Claim 1 currently-IDLE resident EU from the Big-CPU pool and run fn(user_ctx) asynchronously.
+ * Returns true if dispatched (caller must later call ood_cpu_wait_eu), or false if no idle EU
+ * is available. Zero pthread_create / pthread_join.
+ */
+bool ood_cpu_try_spawn_eu(
+    ood_cpu_pool_t *pool,
+    ood_eu_fn       fn,
+    void           *user_ctx,
+    ood_eu_task_t  *out_task
+);
+void ood_cpu_wait_eu(ood_eu_task_t *task);
 
 /*
  * Launches an exact team of nthreads workers [0, nthreads), invoking fn(wid, wid, wid+1, user_ctx)
@@ -66,6 +99,7 @@ ood_status_t ood_cpu_parallel_team(
 
 /*
  * Parallel-for over [0, count) using either static fast-path or Chase-Lev work-stealing.
+ * Non-blocking multi-submitter: dynamically claims currently-IDLE EUs without stalling peers.
  */
 ood_status_t ood_cpu_parallel_for(
     ood_cpu_pool_t            *pool,

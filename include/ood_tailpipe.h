@@ -1,5 +1,5 @@
 /*
- * libood v0.7.2 - ood_tailpipe.h: Causal Latency-Hiding & Tail-Wall Deferral Pipeline
+ * libood v0.9.5 - ood_tailpipe.h: Causal Latency-Hiding & Tail-Wall Deferral Pipeline
  *
  * Core insight:
  *   Hardware OoO ROBs (~500-800 uops) stall completely on long-latency walls (DRAM misses,
@@ -7,10 +7,11 @@
  *   causal order is preserved:
  *     1. Head Lookahead Prefetch (K steps ahead): hides cold-read DRAM latency via MLP.
  *     2. Tail-Wall Deferral (Mode A: 1-core batched write-prefetch flush; Mode B: 2-core
- *        asymmetric lock-free SPSC causal offload): strips non-blocking tail walls off the
- *        critical path without breaking strict causal commit order.
+ *        asymmetric lock-free SPSC causal offload onto a resident Big-CPU EU — zero
+ *        pthread_create / pthread_join): strips non-blocking tail walls off the critical
+ *        path without breaking strict causal commit order.
  *
- *   Zero locks, zero per-item atomics, 100% [BIT-EXACT] identical to sequential execution.
+ *   Zero locks, zero per-item atomics, zero pthread_create, 100% [BIT-EXACT].
  */
 #ifndef LIBOOD_OOD_TAILPIPE_H
 #define LIBOOD_OOD_TAILPIPE_H
@@ -25,8 +26,22 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdatomic.h>
-#include <pthread.h>
 #include <sched.h>
+
+#ifndef LIBOOD_OOD_CPU_H
+typedef struct ood_cpu_pool ood_cpu_pool_t;
+typedef void (*ood_eu_fn)(void *user_ctx);
+typedef struct {
+    ood_cpu_pool_t               *pool;
+    uint32_t                      eu_id;
+    _Alignas(64) _Atomic uint32_t done;
+    ood_eu_fn                     fn;
+    void                         *user_ctx;
+} ood_eu_task_t;
+extern ood_cpu_pool_t *ood_cpu_global(void) __attribute__((weak));
+extern bool            ood_cpu_try_spawn_eu(ood_cpu_pool_t *pool, ood_eu_fn fn, void *user_ctx, ood_eu_task_t *out_task) __attribute__((weak));
+extern void            ood_cpu_wait_eu(ood_eu_task_t *task) __attribute__((weak));
+#endif
 
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
@@ -45,27 +60,12 @@
 #define OOD_TP_PREFETCH_W(addr) __builtin_prefetch((const void *)(addr), 1, 3)
 #endif
 
-/*
- * OOD_TAILPIPE_DEFINE_RUNNER(
- *     NAME,          // Prefix for generated functions:
- *                    //   NAME_run_1c(N, ctx)  - 1-core lookahead + deferred tail-batch
- *                    //   NAME_run_2c(N, ctx)  - 2-core causal offload (Compute -> SPSC -> Tail-Sink)
- *     PKT_T,         // Compact tail packet struct (trivially copyable, e.g., 16-64 bytes)
- *     LOOKAHEAD,     // Prefetch lookahead distance K (e.g., 24 or 32)
- *     BATCH,         // Tail deferral batch size B (power of 2, e.g., 32 or 64)
- *     RING_CAP,      // SPSC ring capacity for 2-core mode (power of 2, e.g., 4096)
- *     PREFETCH_HEAD, // void fn(size_t i, void *ctx)          - prefetch cold input for item i
- *     COMPUTE_HOT,   // void fn(size_t i, PKT_T *out, void *ctx) - hot compute, emits tail pkt
- *     PREFETCH_TAIL, // void fn(const PKT_T *pkt, void *ctx)  - prefetch cold tail target
- *     COMMIT_TAIL    // void fn(const PKT_T *pkt, void *ctx)  - execute tail-wall op in causal order
- * )
- */
 #define OOD_TAILPIPE_DEFINE_RUNNER(NAME, PKT_T, LOOKAHEAD, BATCH, RING_CAP, \
                                    PREFETCH_HEAD, COMPUTE_HOT, PREFETCH_TAIL, COMMIT_TAIL) \
 \
 typedef struct { \
     _Alignas(64) _Atomic size_t head; /* written by producer (Core 0), read by consumer */ \
-    _Alignas(64) _Atomic size_t tail; /* written by consumer (Core 1), read by producer */ \
+    _Alignas(64) _Atomic size_t tail; /* written by consumer (EU 1), read by producer */ \
     _Alignas(64) _Atomic int    done; \
     void                       *ctx; \
     size_t                      total_n; \
@@ -104,7 +104,6 @@ static inline void NAME##_run_1c(size_t n, void *ctx) { \
         if (bcnt == (BATCH)) { \
             NAME##_flush_batch(batch_buf, bcnt, ctx); \
             bcnt = 0; \
-            /* Re-prime head prefetches after tail flush */ \
             size_t next_i = i + 1; \
             size_t end_p = next_i + k; \
             if (end_p > n) end_p = n; \
@@ -118,7 +117,7 @@ static inline void NAME##_run_1c(size_t n, void *ctx) { \
     } \
 } \
 \
-static void *NAME##_consumer_thread(void *arg) { \
+static void NAME##_consumer_eu(void *arg) { \
     NAME##_spsc_t *q = (NAME##_spsc_t *)arg; \
     void *ctx = q->ctx; \
     const size_t mask = (size_t)(RING_CAP) - 1u; \
@@ -156,12 +155,15 @@ static void *NAME##_consumer_thread(void *arg) { \
         tail += chunk; \
         atomic_store_explicit(&q->tail, tail, memory_order_release); \
     } \
-    return NULL; \
 } \
 \
-/* Mode B: 2-Core Asymmetric Causal Offload (Core 0: Prefetch+Compute, Core 1: Tail-Sink) */ \
+/* Mode B: 2-Core Asymmetric Causal Offload onto Resident Big-CPU EU (zero pthread_create) */ \
 static inline void NAME##_run_2c(size_t n, void *ctx) { \
     if (n == 0) return; \
+    if (!ood_cpu_global || !ood_cpu_try_spawn_eu || !ood_cpu_wait_eu) { \
+        NAME##_run_1c(n, ctx); \
+        return; \
+    } \
     NAME##_spsc_t *q = (NAME##_spsc_t *)aligned_alloc(64, sizeof(NAME##_spsc_t)); \
     if (!q) { \
         NAME##_run_1c(n, ctx); \
@@ -172,8 +174,8 @@ static inline void NAME##_run_2c(size_t n, void *ctx) { \
     atomic_init(&q->done, 0); \
     q->ctx = ctx; \
     q->total_n = n; \
-    pthread_t th; \
-    if (pthread_create(&th, NULL, NAME##_consumer_thread, q) != 0) { \
+    ood_eu_task_t eu_task; \
+    if (!ood_cpu_try_spawn_eu(ood_cpu_global(), NAME##_consumer_eu, q, &eu_task)) { \
         free(q); \
         NAME##_run_1c(n, ctx); \
         return; \
@@ -206,7 +208,7 @@ static inline void NAME##_run_2c(size_t n, void *ctx) { \
     } \
     atomic_store_explicit(&q->head, head, memory_order_release); \
     atomic_store_explicit(&q->done, 1, memory_order_release); \
-    pthread_join(th, NULL); \
+    ood_cpu_wait_eu(&eu_task); \
     free(q); \
 }
 

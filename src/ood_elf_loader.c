@@ -40,6 +40,7 @@ extern ood_cpu_pool_t *ood_engine_shared_pool(void);
 #include <stdbool.h>
 #include <string.h>
 #include <stdatomic.h>
+#include <pthread.h>
 #include <limits.h>
 #include <unistd.h>
 #include <sys/mman.h>

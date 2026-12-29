@@ -249,14 +249,10 @@ static void eng_init_once_fn(void) {
     const char *env_v = getenv("OOD_ENGINE_VERBOSE");
     if (env_v && env_v[0] == '1') g_verbose = 1;
 
-    uint32_t req_t = 0;
-    const char *env_t = getenv("OOD_ENGINE_THREADS");
-    if (!env_t) env_t = getenv("OMP_NUM_THREADS");
-    if (env_t && atoi(env_t) > 0) req_t = (uint32_t)atoi(env_t);
-
-    ood_cpu_config_t cfg = { .num_threads = req_t, .deque_capacity = 4096, .spin_iters = 4000 };
-    g_pool = ood_cpu_create(&cfg);
-    g_max_threads = ood_cpu_num_threads(g_pool);
+    /* Route OpenMP / Engine directly into the process-wide unified Big-CPU singleton.
+     * ood_cpu_global() honors OOD_ENGINE_THREADS / OMP_NUM_THREADS and pins EUs 1:1. */
+    g_pool = ood_cpu_global();
+    g_max_threads = g_pool ? ood_cpu_num_threads(g_pool) : 1u;
     if (g_max_threads > ENG_MAX_THREADS) g_max_threads = ENG_MAX_THREADS;
 
     atomic_init(&g_loop.region_gen, 0);

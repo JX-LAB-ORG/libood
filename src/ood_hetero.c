@@ -12,7 +12,6 @@
 #include <string.h>
 #include <math.h>
 #include <time.h>
-#include <pthread.h>
 
 static inline double hetero_now_ms(void) {
     struct timespec ts;
@@ -112,7 +111,8 @@ ood_status_t ood_hetero_run(
     ood_hetero_stream_t stream;
     ood_hetero_stream_init(&stream, total);
 
-    uint32_t nt = cpu_pool ? ood_cpu_num_threads(cpu_pool) : 1u;
+    ood_cpu_pool_t *pool = cpu_pool ? cpu_pool : ood_cpu_global();
+    uint32_t nt = pool ? ood_cpu_num_threads(pool) : 1u;
     hetero_run_ctx_t rc = {
         .stream = &stream,
         .cpu_fn = cpu_fn,
@@ -131,34 +131,23 @@ ood_status_t ood_hetero_run(
     bool use_gpu = (gpu_fn != NULL) && (!cpu_fn || total >= gpu_thr);
     double t0 = hetero_now_ms();
 
-    if (use_gpu && cpu_fn != NULL && cpu_pool && nt >= 2u) {
+    if (use_gpu && cpu_fn != NULL && pool && nt >= 2u) {
         /* Unified Big-CPU persistent EU dispatch: zero pthread_create / pthread_join! */
-        ood_cpu_parallel_team(cpu_pool, nt, hetero_unified_worker_fn, &rc);
+        ood_cpu_parallel_team(pool, nt, hetero_unified_worker_fn, &rc);
         rc.cpu_wall_ms = (double)atomic_load_explicit(&rc.cpu_max_us, memory_order_relaxed) * 1e-3;
     } else {
-        pthread_t gpu_tid;
-        bool gpu_spawned = false;
-        if (use_gpu && cpu_fn != NULL) {
-            if (pthread_create(&gpu_tid, NULL, hetero_gpu_feeder_thread, &rc) == 0) {
-                gpu_spawned = true;
-            }
+        if (use_gpu) {
+            hetero_gpu_feeder_thread(&rc);
         }
-
         if (cpu_fn != NULL) {
             double ct0 = hetero_now_ms();
-            if (!cpu_pool || nt <= 1u || total <= cpu_min) {
+            if (!pool || nt <= 1u || total <= cpu_min) {
                 hetero_cpu_worker_fn(0u, 0u, 1u, &rc);
             } else {
                 ood_dispatch_opts_t dopts = { .policy = OOD_POLICY_STATIC, .grain_size = 1, .expected_skew = 0 };
-                ood_cpu_parallel_for(cpu_pool, (size_t)nt, &dopts, hetero_cpu_worker_fn, &rc);
+                ood_cpu_parallel_for(pool, (size_t)nt, &dopts, hetero_cpu_worker_fn, &rc);
             }
             rc.cpu_wall_ms = hetero_now_ms() - ct0;
-        } else if (use_gpu) {
-            hetero_gpu_feeder_thread(&rc);
-        }
-
-        if (gpu_spawned) {
-            pthread_join(gpu_tid, NULL);
         }
     }
 
@@ -354,41 +343,31 @@ ood_status_t ood_hetero_run_dualq(
     atomic_init(&dc.gpu_chunks, 0);
     atomic_init(&dc.cross_steals, 0);
 
-    uint32_t nt = cpu_pool ? ood_cpu_num_threads(cpu_pool) : 1u;
+    ood_cpu_pool_t *pool = cpu_pool ? cpu_pool : ood_cpu_global();
+    uint32_t nt = pool ? ood_cpu_num_threads(pool) : 1u;
     dc.gpu_wid = (nt >= 2u) ? (nt - 1u) : UINT32_MAX;
     atomic_init(&dc.cpu_max_us, 0u);
 
     double t0 = hetero_now_ms();
     bool need_gpu = (gpu_batch_fn != NULL) && (nh_cnt > 0 || dc.allow_gpu_steal_cpu);
 
-    if (need_gpu && cpu_task_fn != NULL && cpu_pool && nt >= 2u) {
+    if (need_gpu && cpu_task_fn != NULL && pool && nt >= 2u) {
         /* Unified Big-CPU persistent EU dispatch: zero pthread_create / pthread_join! */
-        ood_cpu_parallel_team(cpu_pool, nt, dualq_unified_worker, &dc);
+        ood_cpu_parallel_team(pool, nt, dualq_unified_worker, &dc);
         dc.cpu_wall_ms = (double)atomic_load_explicit(&dc.cpu_max_us, memory_order_relaxed) * 1e-3;
     } else {
-        pthread_t gpu_tid;
-        bool gpu_spawned = false;
-        if (need_gpu && cpu_task_fn != NULL) {
-            if (pthread_create(&gpu_tid, NULL, dualq_gpu_feeder, &dc) == 0) {
-                gpu_spawned = true;
-            }
+        if (need_gpu) {
+            dualq_gpu_feeder(&dc);
         }
-
         if (cpu_task_fn != NULL) {
             double ct0 = hetero_now_ms();
-            if (!cpu_pool || nt <= 1u) {
+            if (!pool || nt <= 1u) {
                 dualq_cpu_worker(0u, 0u, 1u, &dc);
             } else {
                 ood_dispatch_opts_t dopts = { .policy = OOD_POLICY_STATIC, .grain_size = 1, .expected_skew = 0 };
-                ood_cpu_parallel_for(cpu_pool, (size_t)nt, &dopts, dualq_cpu_worker, &dc);
+                ood_cpu_parallel_for(pool, (size_t)nt, &dopts, dualq_cpu_worker, &dc);
             }
             dc.cpu_wall_ms = hetero_now_ms() - ct0;
-        } else if (need_gpu) {
-            dualq_gpu_feeder(&dc);
-        }
-
-        if (gpu_spawned) {
-            pthread_join(gpu_tid, NULL);
         }
     }
 

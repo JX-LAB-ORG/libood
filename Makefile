@@ -50,5 +50,5 @@ libood_engine.so: src/ood_engine.c src/ood_elf_loader.c src/ood_abi.c src/ood_cp
 bench_rob: tests/bench_rob.c include/ood_rob.h src/ood_cpu.c
 	$(CC) $(CFLAGS) -Iinclude tests/bench_rob.c src/ood_cpu.c -o bench_rob -pthread -lm
 
-bench_tailpipe_8core: tests/bench_tailpipe_8core.c include/ood_tailpipe.h include/ood_rob.h include/ood_abi.h
-	$(CC) $(CFLAGS) tests/bench_tailpipe_8core.c -o $@ -pthread
+bench_tailpipe_8core: tests/bench_tailpipe_8core.c include/ood_tailpipe.h include/ood_rob.h include/ood_abi.h libood.a
+	$(CC) $(CFLAGS) tests/bench_tailpipe_8core.c libood.a -o $@ -pthread

@@ -34,7 +34,6 @@ extern char **environ;
  * 1. External Arena / Memory Allocation Hooks (vk 4-Region Zero-Copy)
  * ========================================================================= */
 static pthread_mutex_t   g_arena_lock    = PTHREAD_MUTEX_INITIALIZER;
-static pthread_mutex_t   g_abi_pool_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_once_t    g_abi_atfork_once = PTHREAD_ONCE_INIT;
 static ood_alloc_hooks_t g_arena_hooks   = { NULL, NULL, NULL, NULL, NULL };
 static _Atomic int       g_arena_hooks_active = 0;
@@ -58,17 +57,14 @@ static inline ood_alloc_hooks_t ood_arena_snapshot_hooks(void) {
 
 static void ood_abi_atfork_prepare(void) {
     pthread_mutex_lock(&g_arena_lock);
-    pthread_mutex_lock(&g_abi_pool_lock);
 }
 
 static void ood_abi_atfork_parent(void) {
-    pthread_mutex_unlock(&g_abi_pool_lock);
     pthread_mutex_unlock(&g_arena_lock);
 }
 
 static void ood_abi_atfork_child(void) {
     pthread_mutex_init(&g_arena_lock, NULL);
-    pthread_mutex_init(&g_abi_pool_lock, NULL);
 }
 
 static void ood_abi_register_atfork(void) {
@@ -413,7 +409,6 @@ void ood_elf_unmap_stream(const ood_stream_elf_info_t *info) {
  * ========================================================================= */
 extern ood_cpu_pool_t *ood_engine_shared_pool(void) __attribute__((weak));
 
-static ood_cpu_pool_t *g_abi_pool      = NULL;
 static _Atomic uint64_t g_abi_proof_flags = 0ULL;
 
 static ood_cpu_pool_t *ood_abi_ensure_pool(void) {
@@ -421,17 +416,7 @@ static ood_cpu_pool_t *ood_abi_ensure_pool(void) {
         ood_cpu_pool_t *ep = ood_engine_shared_pool();
         if (ep) return ep;
     }
-    ood_cpu_pool_t *p = __atomic_load_n(&g_abi_pool, __ATOMIC_ACQUIRE);
-    if (p) return p;
-    pthread_once(&g_abi_atfork_once, ood_abi_register_atfork);
-    pthread_mutex_lock(&g_abi_pool_lock);
-    p = g_abi_pool;
-    if (!p) {
-        p = ood_cpu_create(NULL);
-        __atomic_store_n(&g_abi_pool, p, __ATOMIC_RELEASE);
-    }
-    pthread_mutex_unlock(&g_abi_pool_lock);
-    return p;
+    return ood_cpu_global();
 }
 
 typedef struct { ood_abi_range_fn fn; void *arg; } ood_abi_pfor_bridge_t;
