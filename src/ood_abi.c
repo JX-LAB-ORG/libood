@@ -22,6 +22,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <sched.h>
 
 extern char **environ;
 
@@ -37,6 +38,23 @@ static pthread_mutex_t   g_abi_pool_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_once_t    g_abi_atfork_once = PTHREAD_ONCE_INIT;
 static ood_alloc_hooks_t g_arena_hooks   = { NULL, NULL, NULL, NULL, NULL };
 static _Atomic int       g_arena_hooks_active = 0;
+static _Alignas(64) _Atomic uint64_t g_arena_seq = 0ULL;
+
+static inline ood_alloc_hooks_t ood_arena_snapshot_hooks(void) {
+    ood_alloc_hooks_t h;
+    uint32_t spins = 0u;
+    for (;;) {
+        uint64_t s1 = atomic_load_explicit(&g_arena_seq, memory_order_acquire);
+        if (__builtin_expect((s1 & 1ULL) != 0ULL, 0)) {
+            if (++spins > 256u) { sched_yield(); spins = 0u; }
+            continue;
+        }
+        h = g_arena_hooks;
+        atomic_thread_fence(memory_order_acquire);
+        uint64_t s2 = atomic_load_explicit(&g_arena_seq, memory_order_relaxed);
+        if (__builtin_expect(s1 == s2, 1)) return h;
+    }
+}
 
 static void ood_abi_atfork_prepare(void) {
     pthread_mutex_lock(&g_arena_lock);
@@ -60,6 +78,9 @@ static void ood_abi_register_atfork(void) {
 int ood_set_alloc_hooks(const ood_alloc_hooks_t *hooks) {
     pthread_once(&g_abi_atfork_once, ood_abi_register_atfork);
     pthread_mutex_lock(&g_arena_lock);
+    uint64_t s = atomic_load_explicit(&g_arena_seq, memory_order_relaxed);
+    atomic_store_explicit(&g_arena_seq, s + 1ULL, memory_order_release);
+    atomic_thread_fence(memory_order_acq_rel);
     int active = 0;
     if (hooks) {
         g_arena_hooks = *hooks;
@@ -69,24 +90,21 @@ int ood_set_alloc_hooks(const ood_alloc_hooks_t *hooks) {
         memset(&g_arena_hooks, 0, sizeof(g_arena_hooks));
     }
     atomic_store_explicit(&g_arena_hooks_active, active, memory_order_release);
+    atomic_store_explicit(&g_arena_seq, s + 2ULL, memory_order_release);
     pthread_mutex_unlock(&g_arena_lock);
     return 0;
 }
 
 void ood_get_alloc_hooks(ood_alloc_hooks_t *out) {
     if (!out) return;
-    pthread_mutex_lock(&g_arena_lock);
-    *out = g_arena_hooks;
-    pthread_mutex_unlock(&g_arena_lock);
+    *out = ood_arena_snapshot_hooks();
 }
 
 void *ood_arena_alloc(size_t alignment, size_t size) {
     if (size == 0) size = 1;
     if (alignment < sizeof(void *)) alignment = sizeof(void *);
     if (__builtin_expect(atomic_load_explicit(&g_arena_hooks_active, memory_order_acquire), 0)) {
-        pthread_mutex_lock(&g_arena_lock);
-        ood_alloc_hooks_t h = g_arena_hooks;
-        pthread_mutex_unlock(&g_arena_lock);
+        ood_alloc_hooks_t h = ood_arena_snapshot_hooks();
         if (h.alloc_aligned) {
             return h.alloc_aligned(h.ctx, alignment, size);
         }
@@ -99,9 +117,7 @@ void *ood_arena_alloc(size_t alignment, size_t size) {
 void ood_arena_free(void *ptr, size_t size) {
     if (!ptr) return;
     if (__builtin_expect(atomic_load_explicit(&g_arena_hooks_active, memory_order_acquire), 0)) {
-        pthread_mutex_lock(&g_arena_lock);
-        ood_alloc_hooks_t h = g_arena_hooks;
-        pthread_mutex_unlock(&g_arena_lock);
+        ood_alloc_hooks_t h = ood_arena_snapshot_hooks();
         if (h.free_mem) {
             h.free_mem(h.ctx, ptr, size);
             return;
@@ -114,9 +130,7 @@ void ood_arena_free(void *ptr, size_t size) {
 void *ood_arena_map(void *hint, size_t size, int prot) {
     if (size == 0) return MAP_FAILED;
     if (__builtin_expect(atomic_load_explicit(&g_arena_hooks_active, memory_order_acquire), 0)) {
-        pthread_mutex_lock(&g_arena_lock);
-        ood_alloc_hooks_t h = g_arena_hooks;
-        pthread_mutex_unlock(&g_arena_lock);
+        ood_alloc_hooks_t h = ood_arena_snapshot_hooks();
         if (h.map_pages) {
             void *p = h.map_pages(h.ctx, hint, size, prot);
             return p ? p : MAP_FAILED;
@@ -129,9 +143,7 @@ void *ood_arena_map(void *hint, size_t size, int prot) {
 int ood_arena_unmap(void *addr, size_t size) {
     if (!addr || size == 0) return 0;
     if (__builtin_expect(atomic_load_explicit(&g_arena_hooks_active, memory_order_acquire), 0)) {
-        pthread_mutex_lock(&g_arena_lock);
-        ood_alloc_hooks_t h = g_arena_hooks;
-        pthread_mutex_unlock(&g_arena_lock);
+        ood_alloc_hooks_t h = ood_arena_snapshot_hooks();
         if (h.unmap_pages) {
             return h.unmap_pages(h.ctx, addr, size);
         }

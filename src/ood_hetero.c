@@ -32,8 +32,10 @@ typedef struct {
     size_t                   cpu_max_chunk;
     size_t                   gpu_min_chunk;
     size_t                   gpu_max_chunk;
+    uint32_t                 gpu_wid;
     double                   gpu_wall_ms;
     double                   cpu_wall_ms;
+    _Alignas(OOD_CACHELINE_SIZE) _Atomic uint64_t cpu_max_us;
 } hetero_run_ctx_t;
 
 static void *hetero_gpu_feeder_thread(void *arg) {
@@ -50,16 +52,38 @@ static void *hetero_gpu_feeder_thread(void *arg) {
     return NULL;
 }
 
+static inline void hetero_atomic_max_u64(_Atomic uint64_t *dst, uint64_t val) {
+    uint64_t cur = atomic_load_explicit(dst, memory_order_relaxed);
+    while (val > cur) {
+        if (atomic_compare_exchange_weak_explicit(
+                dst, &cur, val, memory_order_relaxed, memory_order_relaxed)) {
+            break;
+        }
+    }
+}
+
 static void hetero_cpu_worker_fn(uint32_t wid, size_t begin_idx, size_t end_idx, void *arg) {
     (void)begin_idx;
     (void)end_idx;
     hetero_run_ctx_t *rc = (hetero_run_ctx_t *)arg;
+    double t0 = hetero_now_ms();
     size_t begin = 0, end = 0;
     while (ood_hetero_claim_adaptive(rc->stream, false, rc->cpu_min_chunk, rc->cpu_max_chunk, &begin, &end)) {
         double c0 = hetero_now_ms();
         rc->cpu_fn(wid, begin, end, rc->user_ctx);
         double dt = hetero_now_ms() - c0;
         ood_hetero_record_progress(rc->stream, false, end - begin, dt);
+    }
+    double el = hetero_now_ms() - t0;
+    hetero_atomic_max_u64(&rc->cpu_max_us, (uint64_t)(el * 1000.0));
+}
+
+static void hetero_unified_worker_fn(uint32_t wid, size_t begin_idx, size_t end_idx, void *arg) {
+    hetero_run_ctx_t *rc = (hetero_run_ctx_t *)arg;
+    if (wid == rc->gpu_wid) {
+        hetero_gpu_feeder_thread(rc);
+    } else {
+        hetero_cpu_worker_fn(wid, begin_idx, end_idx, rc);
     }
 }
 
@@ -88,6 +112,7 @@ ood_status_t ood_hetero_run(
     ood_hetero_stream_t stream;
     ood_hetero_stream_init(&stream, total);
 
+    uint32_t nt = cpu_pool ? ood_cpu_num_threads(cpu_pool) : 1u;
     hetero_run_ctx_t rc = {
         .stream = &stream,
         .cpu_fn = cpu_fn,
@@ -97,37 +122,44 @@ ood_status_t ood_hetero_run(
         .cpu_max_chunk = cpu_max,
         .gpu_min_chunk = gpu_min,
         .gpu_max_chunk = gpu_max,
+        .gpu_wid = (nt >= 2u) ? (nt - 1u) : UINT32_MAX,
         .gpu_wall_ms = 0.0,
         .cpu_wall_ms = 0.0
     };
+    atomic_init(&rc.cpu_max_us, 0u);
 
     bool use_gpu = (gpu_fn != NULL) && (!cpu_fn || total >= gpu_thr);
     double t0 = hetero_now_ms();
 
-    pthread_t gpu_tid;
-    bool gpu_spawned = false;
-    if (use_gpu && cpu_fn != NULL) {
-        if (pthread_create(&gpu_tid, NULL, hetero_gpu_feeder_thread, &rc) == 0) {
-            gpu_spawned = true;
+    if (use_gpu && cpu_fn != NULL && cpu_pool && nt >= 2u) {
+        /* Unified Big-CPU persistent EU dispatch: zero pthread_create / pthread_join! */
+        ood_cpu_parallel_team(cpu_pool, nt, hetero_unified_worker_fn, &rc);
+        rc.cpu_wall_ms = (double)atomic_load_explicit(&rc.cpu_max_us, memory_order_relaxed) * 1e-3;
+    } else {
+        pthread_t gpu_tid;
+        bool gpu_spawned = false;
+        if (use_gpu && cpu_fn != NULL) {
+            if (pthread_create(&gpu_tid, NULL, hetero_gpu_feeder_thread, &rc) == 0) {
+                gpu_spawned = true;
+            }
         }
-    }
 
-    if (cpu_fn != NULL) {
-        double ct0 = hetero_now_ms();
-        uint32_t nt = cpu_pool ? ood_cpu_num_threads(cpu_pool) : 1u;
-        if (!cpu_pool || nt <= 1u || total <= cpu_min) {
-            hetero_cpu_worker_fn(0u, 0u, 1u, &rc);
-        } else {
-            ood_dispatch_opts_t dopts = { .policy = OOD_POLICY_STATIC, .grain_size = 1, .expected_skew = 0 };
-            ood_cpu_parallel_for(cpu_pool, (size_t)nt, &dopts, hetero_cpu_worker_fn, &rc);
+        if (cpu_fn != NULL) {
+            double ct0 = hetero_now_ms();
+            if (!cpu_pool || nt <= 1u || total <= cpu_min) {
+                hetero_cpu_worker_fn(0u, 0u, 1u, &rc);
+            } else {
+                ood_dispatch_opts_t dopts = { .policy = OOD_POLICY_STATIC, .grain_size = 1, .expected_skew = 0 };
+                ood_cpu_parallel_for(cpu_pool, (size_t)nt, &dopts, hetero_cpu_worker_fn, &rc);
+            }
+            rc.cpu_wall_ms = hetero_now_ms() - ct0;
+        } else if (use_gpu) {
+            hetero_gpu_feeder_thread(&rc);
         }
-        rc.cpu_wall_ms = hetero_now_ms() - ct0;
-    } else if (use_gpu) {
-        hetero_gpu_feeder_thread(&rc);
-    }
 
-    if (gpu_spawned) {
-        pthread_join(gpu_tid, NULL);
+        if (gpu_spawned) {
+            pthread_join(gpu_tid, NULL);
+        }
     }
 
     double wall_ms = hetero_now_ms() - t0;
@@ -173,8 +205,10 @@ typedef struct {
     ood_hetero_task_exec_fn  cpu_task_fn;
     ood_hetero_gpu_batch_fn  gpu_batch_fn;
     void                    *user_ctx;
+    uint32_t                 gpu_wid;
     double                   cpu_wall_ms;
     double                   gpu_wall_ms;
+    _Alignas(OOD_CACHELINE_SIZE) _Atomic uint64_t cpu_max_us;
 } dualq_ctx_t;
 
 static void *dualq_gpu_feeder(void *arg) {
@@ -224,6 +258,7 @@ static void *dualq_gpu_feeder(void *arg) {
 static void dualq_cpu_worker(uint32_t wid, size_t b, size_t e, void *arg) {
     (void)b; (void)e;
     dualq_ctx_t *dc = (dualq_ctx_t *)arg;
+    double t0 = hetero_now_ms();
 
     /* 1. Drain CPU-Tiny affinity queue first (zero launch/PCIe overhead) */
     for (;;) {
@@ -244,6 +279,27 @@ static void dualq_cpu_worker(uint32_t wid, size_t b, size_t e, void *arg) {
             atomic_fetch_add_explicit(&dc->cpu_chunks, 1, memory_order_relaxed);
             atomic_fetch_add_explicit(&dc->cross_steals, 1, memory_order_relaxed);
         }
+    }
+    double el = hetero_now_ms() - t0;
+    hetero_atomic_max_u64(&dc->cpu_max_us, (uint64_t)(el * 1000.0));
+}
+
+static void dualq_unified_worker(uint32_t wid, size_t b, size_t e, void *arg) {
+    dualq_ctx_t *dc = (dualq_ctx_t *)arg;
+    if (wid == dc->gpu_wid) {
+        dualq_gpu_feeder(dc);
+        /* Once GPU work is drained, seamlessly help drain any leftover CPU-Tiny tasks */
+        if (dc->cpu_task_fn) {
+            for (;;) {
+                size_t idx = atomic_fetch_add_explicit(&dc->tiny_head, 1, memory_order_relaxed);
+                if (idx >= dc->tiny_count) break;
+                dc->cpu_task_fn(wid, dc->tiny_ids[idx], dc->user_ctx);
+                atomic_fetch_add_explicit(&dc->cpu_done, 1, memory_order_relaxed);
+                atomic_fetch_add_explicit(&dc->cpu_chunks, 1, memory_order_relaxed);
+            }
+        }
+    } else {
+        dualq_cpu_worker(wid, b, e, dc);
     }
 }
 
@@ -298,33 +354,42 @@ ood_status_t ood_hetero_run_dualq(
     atomic_init(&dc.gpu_chunks, 0);
     atomic_init(&dc.cross_steals, 0);
 
+    uint32_t nt = cpu_pool ? ood_cpu_num_threads(cpu_pool) : 1u;
+    dc.gpu_wid = (nt >= 2u) ? (nt - 1u) : UINT32_MAX;
+    atomic_init(&dc.cpu_max_us, 0u);
+
     double t0 = hetero_now_ms();
-    pthread_t gpu_tid;
-    bool gpu_spawned = false;
     bool need_gpu = (gpu_batch_fn != NULL) && (nh_cnt > 0 || dc.allow_gpu_steal_cpu);
 
-    if (need_gpu && cpu_task_fn != NULL) {
-        if (pthread_create(&gpu_tid, NULL, dualq_gpu_feeder, &dc) == 0) {
-            gpu_spawned = true;
+    if (need_gpu && cpu_task_fn != NULL && cpu_pool && nt >= 2u) {
+        /* Unified Big-CPU persistent EU dispatch: zero pthread_create / pthread_join! */
+        ood_cpu_parallel_team(cpu_pool, nt, dualq_unified_worker, &dc);
+        dc.cpu_wall_ms = (double)atomic_load_explicit(&dc.cpu_max_us, memory_order_relaxed) * 1e-3;
+    } else {
+        pthread_t gpu_tid;
+        bool gpu_spawned = false;
+        if (need_gpu && cpu_task_fn != NULL) {
+            if (pthread_create(&gpu_tid, NULL, dualq_gpu_feeder, &dc) == 0) {
+                gpu_spawned = true;
+            }
         }
-    }
 
-    if (cpu_task_fn != NULL) {
-        double ct0 = hetero_now_ms();
-        uint32_t nt = cpu_pool ? ood_cpu_num_threads(cpu_pool) : 1u;
-        if (!cpu_pool || nt <= 1u) {
-            dualq_cpu_worker(0u, 0u, 1u, &dc);
-        } else {
-            ood_dispatch_opts_t dopts = { .policy = OOD_POLICY_STATIC, .grain_size = 1, .expected_skew = 0 };
-            ood_cpu_parallel_for(cpu_pool, (size_t)nt, &dopts, dualq_cpu_worker, &dc);
+        if (cpu_task_fn != NULL) {
+            double ct0 = hetero_now_ms();
+            if (!cpu_pool || nt <= 1u) {
+                dualq_cpu_worker(0u, 0u, 1u, &dc);
+            } else {
+                ood_dispatch_opts_t dopts = { .policy = OOD_POLICY_STATIC, .grain_size = 1, .expected_skew = 0 };
+                ood_cpu_parallel_for(cpu_pool, (size_t)nt, &dopts, dualq_cpu_worker, &dc);
+            }
+            dc.cpu_wall_ms = hetero_now_ms() - ct0;
+        } else if (need_gpu) {
+            dualq_gpu_feeder(&dc);
         }
-        dc.cpu_wall_ms = hetero_now_ms() - ct0;
-    } else if (need_gpu) {
-        dualq_gpu_feeder(&dc);
-    }
 
-    if (gpu_spawned) {
-        pthread_join(gpu_tid, NULL);
+        if (gpu_spawned) {
+            pthread_join(gpu_tid, NULL);
+        }
     }
 
     double wall_ms = hetero_now_ms() - t0;
