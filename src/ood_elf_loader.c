@@ -311,6 +311,10 @@ static _Atomic uint64_t  g_stat_cuda_launches   = 0;
 static _Atomic uint64_t  g_stat_cuda_syncs      = 0;
 static _Atomic uint64_t  g_stat_cublas_gemms    = 0;
 static _Atomic uint64_t  g_stat_cl_enqueues     = 0;
+static _Atomic uint64_t  g_stat_mmap_ops        = 0;
+static _Atomic uint64_t  g_stat_mmap_hugepages  = 0;
+static _Atomic uint64_t  g_stat_munmap_ops      = 0;
+static _Atomic uint64_t  g_stat_madvise_ops     = 0;
 
 /* Saved host libc / libdl function pointers */
 typedef int     (*host_pthread_create_fn)(void *, const void *, void *(*)(void *), void *);
@@ -333,6 +337,9 @@ typedef int     (*host_sched_getaffinity_fn)(pid_t, size_t, void *);
 typedef int     (*host_pthread_getaffinity_np_fn)(unsigned long, size_t, void *);
 typedef int     (*host_pthread_setaffinity_np_fn)(unsigned long, size_t, const void *);
 typedef int     (*host_sched_cpucount_fn)(size_t, const void *);
+typedef void   *(*host_mmap_fn)(void *, size_t, int, int, int, off_t);
+typedef int     (*host_munmap_fn)(void *, size_t);
+typedef int     (*host_madvise_fn)(void *, size_t, int);
 
 static host_pthread_setname_np_fn    g_host_pthread_setname_np    = NULL;
 static host_readlink_fn           g_host_readlink           = NULL;
@@ -352,6 +359,10 @@ static host_sched_getaffinity_fn      g_host_sched_getaffinity      = NULL;
 static host_pthread_getaffinity_np_fn g_host_pthread_getaffinity_np = NULL;
 static host_pthread_setaffinity_np_fn g_host_pthread_setaffinity_np = NULL;
 static host_sched_cpucount_fn         g_host_sched_cpucount         = NULL;
+static host_mmap_fn                   g_host_mmap                   = NULL;
+static host_mmap_fn                   g_host_mmap64                 = NULL;
+static host_munmap_fn                 g_host_munmap                 = NULL;
+static host_madvise_fn                g_host_madvise                = NULL;
 
 /* GPU C ABI host passthrough pointers (Vulkan / CUDA / cuBLAS / OpenCL) */
 typedef void  (*host_vkCmdDispatch_fn)(void *, uint32_t, uint32_t, uint32_t);
@@ -654,6 +665,69 @@ static int ood_passthrough_sched_cpucount(size_t setsize, const void *setp) {
         OOD_STAT_ADD(g_stat_fakecpu_queries, 1);
     }
     return g_host_sched_cpucount(setsize, setp);
+}
+
+/* Loader-owned virtual memory control plane (zero-trap, transparent to guest VA pointers):
+ *  - Routes unfixed private anonymous mappings through external ood_arena hooks when active
+ *  - Automatically upgrades large anonymous mappings (>= 2 MiB) to 2 MiB THP (MADV_HUGEPAGE)
+ *    including PROT_NONE reservations so subsequent mprotect commits inherit VM_HUGEPAGE. */
+static void *ood_loader_mmap_common(host_mmap_fn host_fn, void *addr, size_t length,
+                                    int prot, int flags, int fd, off_t offset) {
+    int is_anon = ((flags & MAP_ANONYMOUS) != 0);
+    if (is_anon && addr == NULL && (flags & (MAP_FIXED | MAP_SHARED)) == 0 && length > 0) {
+        ood_alloc_hooks_t h;
+        ood_get_alloc_hooks(&h);
+        if (h.map_pages && h.unmap_pages) {
+            void *ap = h.map_pages(h.ctx, NULL, length, prot);
+            if (ap && ap != MAP_FAILED) {
+                OOD_STAT_ADD(g_stat_mmap_ops, 1);
+                ood_abi_record_anon_bytes(length);
+                return ap;
+            }
+        }
+    }
+    void *p = host_fn ? host_fn(addr, length, prot, flags, fd, offset)
+                      : mmap(addr, length, prot, flags, fd, offset);
+    if (p != MAP_FAILED && is_anon) {
+        OOD_STAT_ADD(g_stat_mmap_ops, 1);
+        ood_abi_record_anon_bytes(length);
+#ifdef MADV_HUGEPAGE
+        if (length >= (2u << 20)
+#ifdef MAP_HUGETLB
+            && (flags & MAP_HUGETLB) == 0
+#endif
+           ) {
+            if (g_host_madvise) (void)g_host_madvise(p, length, MADV_HUGEPAGE);
+            else (void)madvise(p, length, MADV_HUGEPAGE);
+            OOD_STAT_ADD(g_stat_mmap_hugepages, 1);
+        }
+#endif
+    }
+    return p;
+}
+
+static void *ood_passthrough_mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset) {
+    return ood_loader_mmap_common(g_host_mmap, addr, length, prot, flags, fd, offset);
+}
+
+static void *ood_passthrough_mmap64(void *addr, size_t length, int prot, int flags, int fd, off_t offset) {
+    return ood_loader_mmap_common(g_host_mmap64 ? g_host_mmap64 : g_host_mmap,
+                                  addr, length, prot, flags, fd, offset);
+}
+
+static int ood_passthrough_munmap(void *addr, size_t length) {
+    OOD_STAT_ADD(g_stat_munmap_ops, 1);
+    ood_alloc_hooks_t h;
+    ood_get_alloc_hooks(&h);
+    if (h.map_pages && h.unmap_pages) {
+        return h.unmap_pages(h.ctx, addr, length);
+    }
+    return g_host_munmap ? g_host_munmap(addr, length) : munmap(addr, length);
+}
+
+static int ood_passthrough_madvise(void *addr, size_t length, int advice) {
+    OOD_STAT_ADD(g_stat_madvise_ops, 1);
+    return g_host_madvise ? g_host_madvise(addr, length, advice) : madvise(addr, length, advice);
 }
 
 static int ood_passthrough_prctl(int option, unsigned long arg2, unsigned long arg3,
@@ -1656,6 +1730,10 @@ static ood_cabi_route_t g_cabi_routes[] = {
     { "pthread_getaffinity_np",                       (void *)ood_passthrough_pthread_getaffinity_np, (void **)&g_host_pthread_getaffinity_np },
     { "pthread_setaffinity_np",                       (void *)ood_passthrough_pthread_setaffinity_np, (void **)&g_host_pthread_setaffinity_np },
     { "__sched_cpucount",                             (void *)ood_passthrough_sched_cpucount,         (void **)&g_host_sched_cpucount },
+    { "mmap",                                         (void *)ood_passthrough_mmap,                   (void **)&g_host_mmap },
+    { "mmap64",                                       (void *)ood_passthrough_mmap64,                 (void **)&g_host_mmap64 },
+    { "munmap",                                       (void *)ood_passthrough_munmap,                 (void **)&g_host_munmap },
+    { "madvise",                                      (void *)ood_passthrough_madvise,                (void **)&g_host_madvise },
     /* Zero-trap GPU C ABI routes (Vulkan / CUDA / cuBLAS / OpenCL) */
     { "vkCmdDispatch",                                (void *)ood_passthrough_vkCmdDispatch,      (void **)&g_host_vkCmdDispatch },
     { "vkQueueSubmit",                                (void *)ood_passthrough_vkQueueSubmit,      (void **)&g_host_vkQueueSubmit },
