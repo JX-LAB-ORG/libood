@@ -1886,9 +1886,6 @@ static inline void uk_avx2_i8_f32_8x32(
     (acc) = _mm256_add_epi32((acc), _mm256_madd_epi16(_p16, v_ones)); \
 } while (0)
 #endif
-    const __m256 v_shh  = _mm256_set1_ps(s_hh);
-    const __m256 v_beta = _mm256_set1_ps(beta);
-
     for (int c0 = 0; c0 < nr; c0 += 16) {
         int rem_c = nr - c0;
 #if defined(__AVXVNNI__)
@@ -1967,6 +1964,8 @@ static inline void uk_avx2_i8_f32_8x32(
                 }
             }
 
+            const __m256 v_shh  = _mm256_set1_ps(s_hh);
+            const __m256 v_beta = _mm256_set1_ps(beta);
             __m256i accs[4][2] = { {c00, c01}, {c10, c11}, {c20, c21}, {c30, c31} };
             for (int rr = 0; rr < rem_r; rr++) {
                 float *crow = cptr + (size_t)(r0 + rr) * ldc + c0;
@@ -2021,10 +2020,6 @@ static inline void uk_avx2_dual_i8_f32_8x32(
     const __m256i v_ones  = _mm256_set1_epi16(1);
     (void)cs_hi; (void)cs_lo;
 #endif
-    const __m256 v_shh  = _mm256_set1_ps(s_hh);
-    const __m256 v_shl  = _mm256_set1_ps(s_hl);
-    const __m256 v_beta = _mm256_set1_ps(beta);
-
     for (int c0 = 0; c0 < nr; c0 += 16) {
         int rem_c = nr - c0;
 #if defined(__AVXVNNI__)
@@ -2171,6 +2166,9 @@ static inline void uk_avx2_dual_i8_f32_8x32(
                 }
             }
 
+            const __m256 v_shh  = _mm256_set1_ps(s_hh);
+            const __m256 v_shl  = _mm256_set1_ps(s_hl);
+            const __m256 v_beta = _mm256_set1_ps(beta);
             __m256i hl_arr[4][2] = { {l00, l01}, {l10, l11}, {l20, l21}, {l30, l31} };
             for (int rr = 0; rr < rem_r; rr++) {
                 float *crow = cptr + (size_t)(r0 + rr) * ldc + c0;
@@ -2229,6 +2227,23 @@ typedef struct {
 } ood_i8_par_ctx_t;
 
 #if defined(__aarch64__)
+#if defined(__linux__) && !defined(__ARM_FEATURE_DOTPROD)
+#include <sys/auxv.h>
+#ifndef HWCAP_ASIMDDP
+#define HWCAP_ASIMDDP (1UL << 20)
+#endif
+static pthread_once_t g_arm64_dp_once = PTHREAD_ONCE_INIT;
+static int g_arm64_has_dp = 0;
+static void ood_arm64_probe_dp_once(void) {
+    unsigned long hwcap = getauxval(AT_HWCAP);
+    g_arm64_has_dp = ((hwcap & HWCAP_ASIMDDP) != 0UL) ? 1 : 0;
+}
+static inline int ood_arm64_runtime_has_dotprod(void) {
+    pthread_once(&g_arm64_dp_once, ood_arm64_probe_dp_once);
+    return g_arm64_has_dp;
+}
+#endif
+
 static inline int32x4_t ood_arm64_sdot_s32(int32x4_t acc, int8x16_t a, int8x16_t b) {
 #if defined(__ARM_FEATURE_DOTPROD)
     return vdotq_s32(acc, a, b);
@@ -2242,6 +2257,108 @@ static inline int32x4_t ood_arm64_sdot_s32(int32x4_t acc, int8x16_t a, int8x16_t
 #endif
 }
 
+#if defined(__linux__) && !defined(__ARM_FEATURE_DOTPROD) &&     ((defined(__GNUC__) && __GNUC__ >= 9) || (defined(__clang__) && __clang_major__ >= 10))
+/* Runtime-dispatched ARMv8.2-A hardware sdot microkernel for binaries built without +dotprod */
+static __attribute__((noinline, target("arch=armv8.2-a+dotprod"))) void uk_arm64_i8_f32_8x32_dp_rt(
+    int k4, int dual,
+    const int32_t *pa_hi, const int32_t *pa_lo,
+    const int32_t *pb_hi, const int32_t *pb_lo,
+    float s_hh, float s_hl, float beta,
+    const float *rs_f, const float *cs_f,
+    float *cptr, int ldc, int mr, int nr
+) {
+    const uint8x16_t v_xor80 = vdupq_n_u8(0x80u);
+#define OOD_SDOT_RT(ACC, A, B) __asm__("sdot %0.4s, %1.16b, %2.16b" : "+w"(ACC) : "w"(A), "w"(B))
+    if (!dual) {
+        for (int c0 = 0; c0 < nr; c0 += 16) {
+            int rem_c = nr - c0;
+            for (int r0 = 0; r0 < mr; r0 += 4) {
+                int rem_r = (mr - r0 < 4) ? (mr - r0) : 4;
+                int32x4_t a00 = vdupq_n_s32(0), a01 = vdupq_n_s32(0), a02 = vdupq_n_s32(0), a03 = vdupq_n_s32(0);
+                int32x4_t a10 = vdupq_n_s32(0), a11 = vdupq_n_s32(0), a12 = vdupq_n_s32(0), a13 = vdupq_n_s32(0);
+                int32x4_t a20 = vdupq_n_s32(0), a21 = vdupq_n_s32(0), a22 = vdupq_n_s32(0), a23 = vdupq_n_s32(0);
+                int32x4_t a30 = vdupq_n_s32(0), a31 = vdupq_n_s32(0), a32 = vdupq_n_s32(0), a33 = vdupq_n_s32(0);
+                const int32_t *pah = pa_hi + r0;
+                const int32_t *pbh = pb_hi + c0;
+                for (int p = 0; p < k4; p++) {
+                    int8x16_t bh0 = vreinterpretq_s8_s32(vld1q_s32(pbh));
+                    int8x16_t bh1 = vreinterpretq_s8_s32(vld1q_s32(pbh + 4));
+                    int8x16_t bh2 = vreinterpretq_s8_s32(vld1q_s32(pbh + 8));
+                    int8x16_t bh3 = vreinterpretq_s8_s32(vld1q_s32(pbh + 12));
+                    int8x16_t s0 = vreinterpretq_s8_u8(veorq_u8(vreinterpretq_u8_u32(vdupq_n_u32((uint32_t)pah[0])), v_xor80));
+                    OOD_SDOT_RT(a00, s0, bh0); OOD_SDOT_RT(a01, s0, bh1); OOD_SDOT_RT(a02, s0, bh2); OOD_SDOT_RT(a03, s0, bh3);
+                    if (rem_r > 1) { int8x16_t s1 = vreinterpretq_s8_u8(veorq_u8(vreinterpretq_u8_u32(vdupq_n_u32((uint32_t)pah[1])), v_xor80)); OOD_SDOT_RT(a10, s1, bh0); OOD_SDOT_RT(a11, s1, bh1); OOD_SDOT_RT(a12, s1, bh2); OOD_SDOT_RT(a13, s1, bh3); }
+                    if (rem_r > 2) { int8x16_t s2 = vreinterpretq_s8_u8(veorq_u8(vreinterpretq_u8_u32(vdupq_n_u32((uint32_t)pah[2])), v_xor80)); OOD_SDOT_RT(a20, s2, bh0); OOD_SDOT_RT(a21, s2, bh1); OOD_SDOT_RT(a22, s2, bh2); OOD_SDOT_RT(a23, s2, bh3); }
+                    if (rem_r > 3) { int8x16_t s3 = vreinterpretq_s8_u8(veorq_u8(vreinterpretq_u8_u32(vdupq_n_u32((uint32_t)pah[3])), v_xor80)); OOD_SDOT_RT(a30, s3, bh0); OOD_SDOT_RT(a31, s3, bh1); OOD_SDOT_RT(a32, s3, bh2); OOD_SDOT_RT(a33, s3, bh3); }
+                    pah += OOD_I8_MR; pbh += OOD_I8_NR;
+                }
+                int32x4_t rows[4][4] = { {a00, a01, a02, a03}, {a10, a11, a12, a13}, {a20, a21, a22, a23}, {a30, a31, a32, a33} };
+                for (int rr = 0; rr < rem_r; rr++) {
+                    float *crow = cptr + (size_t)(r0 + rr) * ldc + c0;
+                    float out_buf[16];
+                    for (int cc = 0; cc < 4; cc++) {
+                        float32x4_t fh = vcvtq_f32_s32(rows[rr][cc]);
+                        float32x4_t res = (rs_f && cs_f)
+                            ? vmulq_f32(fh, vmulq_n_f32(vld1q_f32(cs_f + c0 + cc * 4), rs_f[r0 + rr]))
+                            : vmulq_n_f32(fh, s_hh);
+                        if (rem_c >= 16) {
+                            if (beta != 0.0f) res = vfmaq_n_f32(res, vld1q_f32(crow + cc * 4), beta);
+                            vst1q_f32(crow + cc * 4, res);
+                        } else { vst1q_f32(out_buf + cc * 4, res); }
+                    }
+                    if (rem_c < 16) {
+                        if (beta != 0.0f) { for (int j = 0; j < rem_c; j++) crow[j] = out_buf[j] + beta * crow[j]; }
+                        else { memcpy(crow, out_buf, (size_t)rem_c * sizeof(float)); }
+                    }
+                }
+            }
+        }
+        return;
+    }
+    (void)rs_f; (void)cs_f;
+    for (int c0 = 0; c0 < nr; c0 += 8) {
+        int rem_c = nr - c0;
+        for (int r0 = 0; r0 < mr; r0 += 4) {
+            int rem_r = (mr - r0 < 4) ? (mr - r0) : 4;
+            int32x4_t ah00 = vdupq_n_s32(0), ah01 = vdupq_n_s32(0), ah10 = vdupq_n_s32(0), ah11 = vdupq_n_s32(0);
+            int32x4_t ah20 = vdupq_n_s32(0), ah21 = vdupq_n_s32(0), ah30 = vdupq_n_s32(0), ah31 = vdupq_n_s32(0);
+            int32x4_t al00 = vdupq_n_s32(0), al01 = vdupq_n_s32(0), al10 = vdupq_n_s32(0), al11 = vdupq_n_s32(0);
+            int32x4_t al20 = vdupq_n_s32(0), al21 = vdupq_n_s32(0), al30 = vdupq_n_s32(0), al31 = vdupq_n_s32(0);
+            const int32_t *pah = pa_hi + r0, *pal = pa_lo + r0, *pbh = pb_hi + c0, *pbl = pb_lo + c0;
+            for (int p = 0; p < k4; p++) {
+                int8x16_t bh0 = vreinterpretq_s8_s32(vld1q_s32(pbh)), bh1 = vreinterpretq_s8_s32(vld1q_s32(pbh + 4));
+                int8x16_t bl0 = vreinterpretq_s8_s32(vld1q_s32(pbl)), bl1 = vreinterpretq_s8_s32(vld1q_s32(pbl + 4));
+                int8x16_t sh0 = vreinterpretq_s8_u8(veorq_u8(vreinterpretq_u8_u32(vdupq_n_u32((uint32_t)pah[0])), v_xor80));
+                int8x16_t sl0 = vreinterpretq_s8_u8(veorq_u8(vreinterpretq_u8_u32(vdupq_n_u32((uint32_t)pal[0])), v_xor80));
+                OOD_SDOT_RT(ah00, sh0, bh0); OOD_SDOT_RT(ah01, sh0, bh1); OOD_SDOT_RT(al00, sl0, bh0); OOD_SDOT_RT(al00, sh0, bl0); OOD_SDOT_RT(al01, sl0, bh1); OOD_SDOT_RT(al01, sh0, bl1);
+                if (rem_r > 1) { int8x16_t sh1 = vreinterpretq_s8_u8(veorq_u8(vreinterpretq_u8_u32(vdupq_n_u32((uint32_t)pah[1])), v_xor80)), sl1 = vreinterpretq_s8_u8(veorq_u8(vreinterpretq_u8_u32(vdupq_n_u32((uint32_t)pal[1])), v_xor80)); OOD_SDOT_RT(ah10, sh1, bh0); OOD_SDOT_RT(ah11, sh1, bh1); OOD_SDOT_RT(al10, sl1, bh0); OOD_SDOT_RT(al10, sh1, bl0); OOD_SDOT_RT(al11, sl1, bh1); OOD_SDOT_RT(al11, sh1, bl1); }
+                if (rem_r > 2) { int8x16_t sh2 = vreinterpretq_s8_u8(veorq_u8(vreinterpretq_u8_u32(vdupq_n_u32((uint32_t)pah[2])), v_xor80)), sl2 = vreinterpretq_s8_u8(veorq_u8(vreinterpretq_u8_u32(vdupq_n_u32((uint32_t)pal[2])), v_xor80)); OOD_SDOT_RT(ah20, sh2, bh0); OOD_SDOT_RT(ah21, sh2, bh1); OOD_SDOT_RT(al20, sl2, bh0); OOD_SDOT_RT(al20, sh2, bl0); OOD_SDOT_RT(al21, sl2, bh1); OOD_SDOT_RT(al21, sh2, bl1); }
+                if (rem_r > 3) { int8x16_t sh3 = vreinterpretq_s8_u8(veorq_u8(vreinterpretq_u8_u32(vdupq_n_u32((uint32_t)pah[3])), v_xor80)), sl3 = vreinterpretq_s8_u8(veorq_u8(vreinterpretq_u8_u32(vdupq_n_u32((uint32_t)pal[3])), v_xor80)); OOD_SDOT_RT(ah30, sh3, bh0); OOD_SDOT_RT(ah31, sh3, bh1); OOD_SDOT_RT(al30, sl3, bh0); OOD_SDOT_RT(al30, sh3, bl0); OOD_SDOT_RT(al31, sl3, bh1); OOD_SDOT_RT(al31, sh3, bl1); }
+                pah += OOD_I8_MR; pal += OOD_I8_MR; pbh += OOD_I8_NR; pbl += OOD_I8_NR;
+            }
+            int32x4_t ah_r[4][2] = { {ah00, ah01}, {ah10, ah11}, {ah20, ah21}, {ah30, ah31} };
+            int32x4_t al_r[4][2] = { {al00, al01}, {al10, al11}, {al20, al21}, {al30, al31} };
+            for (int rr = 0; rr < rem_r; rr++) {
+                float *crow = cptr + (size_t)(r0 + rr) * ldc + c0;
+                float out_buf[8];
+                for (int cc = 0; cc < 2; cc++) {
+                    float32x4_t res = vfmaq_n_f32(vmulq_n_f32(vcvtq_f32_s32(ah_r[rr][cc]), s_hh), vcvtq_f32_s32(al_r[rr][cc]), s_hl);
+                    if (rem_c >= 8) {
+                        if (beta != 0.0f) res = vfmaq_n_f32(res, vld1q_f32(crow + cc * 4), beta);
+                        vst1q_f32(crow + cc * 4, res);
+                    } else { vst1q_f32(out_buf + cc * 4, res); }
+                }
+                if (rem_c < 8) {
+                    if (beta != 0.0f) { for (int j = 0; j < rem_c; j++) crow[j] = out_buf[j] + beta * crow[j]; }
+                    else { memcpy(crow, out_buf, (size_t)rem_c * sizeof(float)); }
+                }
+            }
+        }
+    }
+#undef OOD_SDOT_RT
+}
+#endif
+
 static inline void uk_arm64_i8_f32_8x32(
     int k4, int dual,
     const int32_t *pa_hi, const int32_t *pa_lo,
@@ -2251,6 +2368,13 @@ static inline void uk_arm64_i8_f32_8x32(
     const float *rs_f, const float *cs_f,
     float *cptr, int ldc, int mr, int nr
 ) {
+#if defined(__linux__) && !defined(__ARM_FEATURE_DOTPROD) &&     ((defined(__GNUC__) && __GNUC__ >= 9) || (defined(__clang__) && __clang_major__ >= 10))
+    if (ood_arm64_runtime_has_dotprod()) {
+        uk_arm64_i8_f32_8x32_dp_rt(k4, dual, pa_hi, pa_lo, pb_hi, pb_lo,
+                                   s_hh, s_hl, beta, rs_f, cs_f, cptr, ldc, mr, nr);
+        return;
+    }
+#endif
 #if !defined(__ARM_FEATURE_MATMUL_INT8)
     const uint8x16_t v_xor80 = vdupq_n_u8(0x80u);
     (void)cs_hi; (void)cs_lo;
