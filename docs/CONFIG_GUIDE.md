@@ -71,7 +71,7 @@ Usage: `./libood_engine.so [options] <target_binary> [args...]`
 | `--gemm=MODE` | `1` (auto) | GEMM acceleration mode for intercepted calls: `0`=FP32, `1`=auto, `2`=dual_i8, `3`=q4 |
 | `--vk` | off | Enable the `OOD_VK_SANDBOX=1` sandbox marker |
 | `--verbose`, `-v` | off | Print engine topology, load chain and telemetry to `stderr` |
-| `--version` | — | Print engine version, ABI version and SMT topology probe, then exit |
+| `--version`, `-V` | — | Print engine version, ABI version, SMT topology probe, and license / project links, then exit |
 | `--` | — | End engine option parsing; remaining arguments go to the target unchanged |
 
 ### 2.2 Environment variable quick reference

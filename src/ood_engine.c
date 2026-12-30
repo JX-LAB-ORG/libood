@@ -841,6 +841,26 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t offset) {
     return p;
 }
 
+/* Legal / project links shown by --version and --help (same shape as cfs-tool). */
+#define OOD_LEGAL_COPYRIGHT "Copyright (C) 2026 JX-LAB-ORG"
+#define OOD_LEGAL_LICENSE   "GPL-3.0-only"
+#define OOD_LEGAL_WEBSITE   "https://jing-xiu.net"
+#define OOD_LEGAL_DOCS      "https://jing-xiu.net/support/docs/libood"
+#define OOD_LEGAL_SUPPORT   "https://jing-xiu.net/support"
+#define OOD_LEGAL_SOURCE    "https://github.com/JX-LAB-ORG/libood"
+
+static void ood_print_legal(FILE *f) {
+    fprintf(f,
+        "%s\n"
+        "License: %s\n"
+        "Web:     %s\n"
+        "Docs:    %s\n"
+        "Support: %s\n"
+        "Source:  %s\n",
+        OOD_LEGAL_COPYRIGHT, OOD_LEGAL_LICENSE, OOD_LEGAL_WEBSITE,
+        OOD_LEGAL_DOCS, OOD_LEGAL_SUPPORT, OOD_LEGAL_SOURCE);
+}
+
 static void __attribute__((used, noreturn)) ood_engine_main(int argc, char **argv) {
     char **envp = &argv[argc + 1];
     int argi = 1;
@@ -904,11 +924,12 @@ static void __attribute__((used, noreturn)) ood_engine_main(int argc, char **arg
                    "  --fakegpu[=N]       Virtualize GPU/BLAS library discovery\n"
                    "  --gemm=MODE         Set GEMM acceleration mode (0=fp32,1=auto,2=dual_i8,3=q4)\n"
                    "  --verbose, -v       Print engine telemetry on stderr\n"
-                   "  --version           Print version, ABI, and CPU topology\n"
+                   "  --version, -V       Print version, ABI, CPU topology, and license information\n"
                    "  --help, -h          Show this help message\n");
+            ood_print_legal(stdout);
             fflush(stdout);
             _exit(0);
-        } else if (strcmp(argv[argi], "--version") == 0) {
+        } else if (strcmp(argv[argi], "--version") == 0 || strcmp(argv[argi], "-V") == 0) {
             ood_smt_topology_t topo;
             ood_smt_detect(&topo);
             const char *mstr = (topo.mode == OOD_SMT_TRUE_SHARED) ? "SHARED_L1D" :
@@ -922,6 +943,7 @@ static void __attribute__((used, noreturn)) ood_engine_main(int argc, char **arg
                    abi->version, (unsigned)AT_OOD_ABI, abi->struct_size, has_voxc ? voxc_p : "optional/not-found");
             printf("  CPU Topology : logical=%d | SMT_mode=%s | hop=%.1f ns\n",
                    topo.num_logical, mstr, topo.probe_hop_ns);
+            ood_print_legal(stdout);
             fflush(stdout);
             _exit(0);
         } else if (strcmp(argv[argi], "--") == 0) {
