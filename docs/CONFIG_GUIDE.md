@@ -1,125 +1,133 @@
-# libood v0.9.6 详细配置指南
+# libood v0.9.6 Configuration Guide
 
-本指南覆盖 `libood` v0.9.6 的编译构建选项、`libood_engine.so` 零侵入加载器命令行与环境变量、统一大 CPU 池（`ood_cpu`）、多通道矩乘（`ood_gemm`）、N 通道超级大乱序（`ood_hetero` / `ood_rob`）以及超级 SIMD 与硬件探测（`ood_ssimd`）的完整配置方法。
+This guide covers the build options of `libood` v0.9.6, the `libood_engine.so` zero-intrusion
+loader command line and environment variables, the unified big CPU pool (`ood_cpu`), multi-channel
+GEMM (`ood_gemm`), N-channel Super-OoO streams (`ood_hetero` / `ood_rob`), and the Super-SIMD and
+hardware probe facilities (`ood_ssimd`).
 
-## 1. 编译与目标平台配置
+## 1. Build and target platform configuration
 
-### 1.1 标准构建目标
+### 1.1 Standard build targets
 
-在 `libood` 仓库根目录执行：
+Run from the `libood` repository root:
 
 ```bash
-# 构建静态库 libood.a 并运行全部 12 项回归测试
+# Build the static library libood.a and run all 12 regression suites
 make clean && make test
 
-# 构建可独立执行的双模式 ELF64 加载器 / 共享库
+# Build the standalone dual-mode ELF64 loader / shared object
 make libood_engine.so
 
-# 构建 Macro-ROB / TailPipe 专项基准工具（可选）
+# Build the Macro-ROB / TailPipe benchmark tools (optional)
 make bench_rob bench_tailpipe_8core
 ```
 
-默认 `Makefile` 使用 `CFLAGS = -O3 -march=native -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -pthread -Iinclude`。
+The default `Makefile` uses `CFLAGS = -O3 -march=native -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -pthread -Iinclude`.
 
-### 1.2 分架构编译参数推荐
+### 1.2 Recommended CFLAGS per architecture
 
-如果进行交叉编译、固定指令集分发或在 Android Termux 上编译，建议显式覆盖 `CFLAGS`：
+When cross-compiling, distributing fixed-ISA builds, or building on Android Termux, override
+`CFLAGS` explicitly:
 
-| 目标平台 | 推荐 `CFLAGS` 追加项 | 激活的核心加速通道 |
+| Target platform | Recommended `CFLAGS` additions | Core acceleration path enabled |
 | :--- | :--- | :--- |
-| x86_64 服务器（Ice Lake / Sapphire Rapids / Zen 4+） | `-O3 -march=native` | AVX-512F + VNNI（64 MAC/指令）+ AVX-512-FP16（32 MAC/指令） |
-| x86_64 通用桌面（Haswell / Zen 2/3） | `-O3 -mavx2 -mfma -mf16c` | AVX2 + FMA（FP32/FP16-F16C `4×16` 微核） |
-| ARM64 高通骁龙 865 / 870（SM8250 / Termux） | `-O3 -march=armv8.2-a+fp16+dotprod` | ARMv8.2 原生 FP16（`vfmaq_laneq_f16` `8×16`）+ `vdotq_s32`（16 MAC/指令） |
-| ARM64 高通骁龙 8 Gen 2/3 / AWS Graviton4 | `-O3 -march=armv8.6-a+fp16+dotprod+i8mm` | ARMv8.2 FP16 + `vusdotq_s32` i8mm（32 MAC/指令） |
-| ARM64 老款 ARMv8.0-A（无 `dotprod`/`i8mm`） | `-O3 -march=armv8-a` | NEON FP32 `8×8` + 防溢出 `vmull_s8` INT8/Q4 基线（8 MAC/指令） |
-| 便携标量 / 调试验证 | `-O2 -g -fsanitize=address,undefined` | 纯 C11 标量路径 + ASan/UBSan 内存与未定义行为校验 |
+| x86_64 servers (Ice Lake / Sapphire Rapids / Zen 4+) | `-O3 -march=native` | AVX-512F + VNNI (64 MAC/instruction) + AVX-512-FP16 (32 MAC/instruction) |
+| x86_64 desktop (Haswell / Zen 2/3) | `-O3 -mavx2 -mfma -mf16c` | AVX2 + FMA (FP32 / FP16-F16C `4x16` micro-kernel) |
+| ARM64 Snapdragon 865 / 870 (SM8250 / Termux) | `-O3 -march=armv8.2-a+fp16+dotprod` | ARMv8.2 native FP16 (`vfmaq_laneq_f16` `8x16`) + `vdotq_s32` (16 MAC/instruction) |
+| ARM64 Snapdragon 8 Gen 2/3 / AWS Graviton4 | `-O3 -march=armv8.6-a+fp16+dotprod+i8mm` | ARMv8.2 FP16 + `vusdotq_s32` i8mm (32 MAC/instruction) |
+| Older ARM64 ARMv8.0-A (no `dotprod` / `i8mm`) | `-O3 -march=armv8-a` | NEON FP32 `8x8` + overflow-safe `vmull_s8` INT8/Q4 baseline (8 MAC/instruction) |
+| Portable scalar / debug validation | `-O2 -g -fsanitize=address,undefined` | Pure C11 scalar path + ASan/UBSan memory and undefined-behavior checks |
 
-### 1.3 可选编译期配置宏
+### 1.3 Optional compile-time configuration macros
 
-| 编译宏 | 默认值 | 作用说明 |
+| Macro | Default | Meaning |
 | :--- | :--- | :--- |
-| `-DOOD_GEMM_FORCE_NATIVE_F16` | 未定义 | 在同时具备 VNNI/`dotprod`/`i8mm` 的 CPU 上，强制 `ood_gemm_f16()` 走原生 FP16 流式微核而非 Dual-INT8（`ood_gemm_f16_native()` 始终可用，不受此宏限制） |
-| `-DOOD_ROB_MAX_WORKERS=N` | `256` | Macro-ROB 最大并行执行槽位数 |
-| `-DOOD_ROB_MAX_OBJ_BYTES=N` | `64` | Macro-ROB 单对象内联快照字节上限 |
-| `-DOOD_ROB_SLICE_OPS=N` | `256` | Macro-ROB 每个 epoch 的单槽位切片操作数 |
-| `-DOOD_ROB_PROBE_OPS=N` | `64` | Macro-ROB 零回退自适应探针的采样操作数 |
-| `-DOOD_ROB_MIN_NS_PER_OP=N` | `110` | 单操作耗时低于该纳秒阈值时自动回落顺序直通，防止轻量循环调度倒挂 |
+| `-DOOD_GEMM_FORCE_NATIVE_F16` | undefined | On CPUs that also have VNNI / `dotprod` / `i8mm`, force `ood_gemm_f16()` to use the native FP16 streaming micro-kernel instead of Dual-INT8 (`ood_gemm_f16_native()` is always available and unaffected by this macro) |
+| `-DOOD_ROB_MAX_WORKERS=N` | `256` | Maximum number of parallel execution slots in Macro-ROB |
+| `-DOOD_ROB_MAX_OBJ_BYTES=N` | `64` | Maximum inline snapshot bytes per Macro-ROB object |
+| `-DOOD_ROB_SLICE_OPS=N` | `256` | Operations per slot slice in each Macro-ROB epoch |
+| `-DOOD_ROB_PROBE_OPS=N` | `64` | Sample operations for the zero-fallback adaptive probe |
+| `-DOOD_ROB_MIN_NS_PER_OP=N` | `110` | Below this ns/op threshold, fall back to sequential passthrough so lightweight loops are not slowed down by dispatch overhead |
 
-## 2. `libood_engine.so` 运行时加载器配置
+## 2. `libood_engine.so` runtime loader configuration
 
-`libood_engine.so` 既是共享库也是可直接执行的用户态 ELF64 加载器，支持直接接管目标程序而无需修改源码或重新编译。
+`libood_engine.so` is both a shared library and a directly executable user-space ELF64 loader. It
+takes over a target program without modifying or recompiling its source.
 
-### 2.1 命令行参数
+### 2.1 Command-line options
 
-用法：`./libood_engine.so [options] <target_binary> [args...]`
+Usage: `./libood_engine.so [options] <target_binary> [args...]`
 
-| 参数 | 默认状态 | 作用说明 |
+| Option | Default | Meaning |
 | :--- | :--- | :--- |
-| `--load`, `-l` | **默认开启** | 使用用户态 ELF64 加载器直接加载目标程序，并注入控制面与 `AT_OOD_ABI` |
-| `--preload` | 关闭 | 回退为传统 `LD_PRELOAD` + `execvp` 模式（遇到特殊静态/受限二进制时使用） |
-| `--shell`, `-s` | 关闭 | 启动一个已自动挂载 `libood` 加速环境的交互式 Shell |
-| `--threads=N` | 自动检测 | 限制 `libood` 大 CPU 池的最大常驻 EU 工作线程数 |
-| `--pin` / `--no-pin` | 自动 | 启用或禁用 1:1 CPU 核亲和绑定（`sched_setaffinity`） |
-| `--fakecpu[=N]` | **`1`** | 向目标程序虚拟报告的 CPU 核数。默认 `1`（大单核 Big-OoO 视图，避免 guest 自己乱开过多线程与 `libood` 互抢）；设为 `0` 等同于关闭 |
-| `--raw-cpus` | 关闭 | `--fakecpu=0` 的别名，向目标程序暴露真实物理核数 |
-| `--fakegpu[=N]` | 关闭 | 虚拟化 GPU / BLAS 库发现 |
-| `--gemm=MODE` | `1`（auto） | 设置拦截到的 GEMM 加速模式：`0`=FP32，`1`=auto，`2`=dual_i8，`3`=q4 |
-| `--vk` | 关闭 | 启用 `OOD_VK_SANDBOX=1` 沙箱标记 |
-| `--verbose`, `-v` | 关闭 | 向 `stderr` 输出引擎拓扑、加载链与遥测信息 |
-| `--version` | — | 打印引擎版本、ABI 版本与 SMT 拓扑探测结果后退出 |
-| `--` | — | 显式结束引擎选项解析，后续参数原样传给目标程序 |
+| `--load`, `-l` | **on** | Use the user-space ELF64 loader to load the target and inject the control plane and `AT_OOD_ABI` |
+| `--preload` | off | Fall back to the classic `LD_PRELOAD` + `execvp` mode (for unusual static or restricted binaries) |
+| `--shell`, `-s` | off | Start an interactive shell with the `libood` acceleration environment already mounted |
+| `--threads=N` | auto-detect | Limit the maximum number of resident EU worker threads in the `libood` big CPU pool |
+| `--pin` / `--no-pin` | auto | Enable or disable 1:1 CPU core affinity pinning (`sched_setaffinity`) |
+| `--fakecpu[=N]` | **`1`** | Virtual CPU count reported to the target program. Default `1` (big single-core Big-OoO view, so the guest does not spawn excessive threads competing with `libood`); `0` disables it |
+| `--raw-cpus` | off | Alias for `--fakecpu=0`: expose the real physical CPU count to the target |
+| `--fakegpu[=N]` | off | Virtualize GPU / BLAS library discovery |
+| `--gemm=MODE` | `1` (auto) | GEMM acceleration mode for intercepted calls: `0`=FP32, `1`=auto, `2`=dual_i8, `3`=q4 |
+| `--vk` | off | Enable the `OOD_VK_SANDBOX=1` sandbox marker |
+| `--verbose`, `-v` | off | Print engine topology, load chain and telemetry to `stderr` |
+| `--version` | — | Print engine version, ABI version and SMT topology probe, then exit |
+| `--` | — | End engine option parsing; remaining arguments go to the target unchanged |
 
-### 2.2 环境变量速查
+### 2.2 Environment variable quick reference
 
-命令行选项会自动转换为对应环境变量并向子进程链式传递；也可直接通过 `export` 配置：
+Command-line options are translated into the corresponding environment variables and propagated
+down the child process chain; they can also be set directly with `export`:
 
-| 环境变量 | 有效值 | 作用说明 |
+| Variable | Values | Meaning |
 | :--- | :--- | :--- |
-| `OOD_ENGINE_THREADS` | 正整数 | 控制 `ood_cpu` 常驻 EU 线程数；未设置时自动回退读取 `OMP_NUM_THREADS`，再未设置则按 `sched_getaffinity` 自动检测 |
-| `OOD_ENGINE_PIN` | `0` / `1` | 是否将常驻 EU 1:1 绑定到物理核 |
-| `OOD_FAKE_CPU` | `0` / 正整数 | 覆盖 `--fakecpu` 设置（默认 `1`；`0` 暴露真实核数） |
-| `OOD_FAKE_GPU` | `0` / 正整数 | 覆盖 `--fakegpu` 设置 |
-| `OOD_GEMM_MODE` | `0` / `1` / `2` / `3` | 控制 BLAS/GEMM 拦截模式（`0`=FP32，`1`=auto，`2`=dual_i8，`3`=q4） |
-| `OOD_CHAIN_LOADER` | `0` / `1` | 控制多跳子进程（`posix_spawn`/`exec`）是否自动延续 `libood_engine.so` 加载链 |
-| `OOD_ENGINE_SELF_PATH` | 绝对路径 | 显式指定 `libood_engine.so` 路径供链式加载器与 `AT_OOD_ABI` 查找 |
-| `OOD_FORCE_DUAL_LD` | `0` / `1` | 强制启用双动态链接器隔离路径（调试/兼容用途） |
-| `OOD_ENGINE_VERBOSE` | `0` / `1` | 开启详细加载与调度日志 |
+| `OOD_ENGINE_THREADS` | positive integer | Resident EU thread count for `ood_cpu`; if unset, falls back to `OMP_NUM_THREADS`, then auto-detects via `sched_getaffinity` |
+| `OOD_ENGINE_PIN` | `0` / `1` | Whether to pin resident EUs 1:1 to physical cores |
+| `OOD_FAKE_CPU` | `0` / positive integer | Overrides `--fakecpu` (default `1`; `0` exposes the real CPU count) |
+| `OOD_FAKE_GPU` | `0` / positive integer | Overrides `--fakegpu` |
+| `OOD_GEMM_MODE` | `0` / `1` / `2` / `3` | BLAS/GEMM interception mode (`0`=FP32, `1`=auto, `2`=dual_i8, `3`=q4) |
+| `OOD_CHAIN_LOADER` | `0` / `1` | Whether multi-hop child processes (`posix_spawn` / `exec`) continue the `libood_engine.so` load chain |
+| `OOD_ENGINE_SELF_PATH` | absolute path | Explicit `libood_engine.so` path for the chained loader and `AT_OOD_ABI` lookups |
+| `OOD_FORCE_DUAL_LD` | `0` / `1` | Force the dual dynamic-linker isolation path (debug / compatibility) |
+| `OOD_ENGINE_VERBOSE` | `0` / `1` | Enable verbose loading and scheduling logs |
 
-### 2.3 常用启动配方
+### 2.3 Common launch recipes
 
 ```bash
-# 1. 默认大单核 Big-OoO 视图（推荐用于 JVM、软件光栅、易过度开线程的程序）
+# 1. Default big single-core Big-OoO view (recommended for JVM, software rasterizers,
+#    and programs that tend to spawn too many threads)
 ./libood_engine.so --verbose /usr/bin/java -Xmx2G -jar app.jar
 
-# 2. 需要目标程序感知真实核数，同时指定 GEMM 走 Dual-INT8
+# 2. Target sees the real CPU count while GEMM uses Dual-INT8
 ./libood_engine.so --raw-cpus --gemm=2 ./my_compute_app
 
-# 3. 限制最大 4 个 EU 并关闭绑核（适合共享容器 / 轻量测试）
+# 3. Cap at 4 EUs and disable pinning (shared containers / light tests)
 ./libood_engine.so --threads=4 --no-pin ./my_app
 
-# 4. 启动交互式加速 Shell，会话内所有命令自动继承配置
+# 4. Interactive accelerated shell; all commands inherit the configuration
 ./libood_engine.so --shell --threads=6
 ```
 
-## 3. 统一大 CPU 池（`ood_cpu`）配置
+## 3. Unified big CPU pool (`ood_cpu`) configuration
 
-在 C/C++ 程序中直接链接 `libood.a` 时，推荐优先复用进程级统一单例 `ood_cpu_global()`，避免多模块各自建池造成核心争抢。
+When linking `libood.a` directly into C/C++ programs, prefer the process-wide singleton
+`ood_cpu_global()` to avoid multiple pools competing for cores.
 
-### 3.1 线程池初始化配置（`ood_cpu_config_t`）
+### 3.1 Pool initialization (`ood_cpu_config_t`)
 
-| 字段 | 默认值（传 `0`） | 调优建议 |
+| Field | Default (pass `0`) | Tuning advice |
 | :--- | :--- | :--- |
-| `num_threads` | 自动检测可用 CPU 核数 | 生产环境留 `0`（或受 `OOD_ENGINE_THREADS` 控制）；基准对比时显式指定 |
-| `deque_capacity` | `4096`（须为 2 的幂） | 每核 Chase-Lev 窃取队列容量；极细粒度任务超过 4096 块时可调大到 `8192` 或 `16384` |
-| `spin_iters` | `4000` | 工作线程休眠前的自旋轮数；超低延迟高频派发可调大（如 `16000`），省电/多租户环境可调小（如 `500`） |
+| `num_threads` | auto-detected available CPUs | Leave `0` in production (or control via `OOD_ENGINE_THREADS`); set explicitly for benchmark comparisons |
+| `deque_capacity` | `4096` (must be a power of two) | Per-core Chase-Lev stealing deque capacity; raise to `8192` or `16384` for very fine-grained jobs with more than 4096 chunks |
+| `spin_iters` | `4000` | Spin iterations before a worker sleeps; raise for ultra-low-latency dispatch (e.g. `16000`), lower for power-saving / multi-tenant hosts (e.g. `500`) |
 
 ```c
 #include "ood.h"
 
-/* 方式 A：推荐，直接获取全局统一 Big-CPU 单例（fork 安全，1:1 核接管） */
+/* Option A (recommended): process-wide singleton (fork-safe, 1:1 core takeover) */
 ood_cpu_pool_t *pool = ood_cpu_global();
 
-/* 方式 B：自定义隔离池（仅在需要独立线程数或自旋策略时使用） */
+/* Option B: isolated custom pool (only when a separate thread count or spin policy is needed) */
 ood_cpu_config_t cfg = {
     .num_threads    = 4,
     .deque_capacity = 4096,
@@ -128,51 +136,55 @@ ood_cpu_config_t cfg = {
 ood_cpu_pool_t *custom_pool = ood_cpu_create(&cfg);
 ```
 
-### 3.2 任务派发策略（`ood_dispatch_opts_t`）
+### 3.2 Task dispatch policy (`ood_dispatch_opts_t`)
 
-| 字段 | 可选值 | 适用场景 |
+| Field | Values | When to use |
 | :--- | :--- | :--- |
-| `policy` | `OOD_POLICY_AUTO` / `STATIC` / `STEAL` | 默认 `AUTO`（自动防回退）；规则均匀循环用 `STATIC`；重度长尾负载用 `STEAL` |
-| `grain_size` | `0`（自动）或正整数 | 单个窃取块的最小元素数；单元素耗时极短时适当调大（如 `64`–`256`）以摊薄原子开销 |
-| `expected_skew` | `0`（均匀）/ `1`（中等）/ `2+`（重度倾斜） | 给 `AUTO` 策略的先验提示，避免前期探测浪费 |
+| `policy` | `OOD_POLICY_AUTO` / `STATIC` / `STEAL` | Default `AUTO` (automatic anti-regression); `STATIC` for uniform regular loops; `STEAL` for heavy tail workloads |
+| `grain_size` | `0` (auto) or positive integer | Minimum elements per stolen chunk; raise (e.g. `64`-`256`) when a single element is very cheap, to amortize atomic overhead |
+| `expected_skew` | `0` (uniform) / `1` (medium) / `2+` (heavy) | Prior hint for the `AUTO` policy, to avoid wasted probing |
 
-## 4. 多通道矩乘（`ood_gemm`）配置
+## 4. Multi-channel GEMM (`ood_gemm`) configuration
 
-`libood` v0.9.6 提供 `<1ms` 实测通道探针与 N 通道异构列切片矩乘，可将不同 CPU 指令通道（FP16、Dual-INT8、FP32、INT8）以及外部 GPU/NPU 回调合并到同一次 `C = alpha * op(A) * op(B) + beta * C` 计算中。
+`libood` v0.9.6 provides a `<1ms` channel probe and N-channel heterogeneous column-sliced GEMM that
+combines different CPU instruction channels (FP16, Dual-INT8, FP32, INT8) and external GPU/NPU
+callbacks in a single `C = alpha * op(A) * op(B) + beta * C`.
 
-### 4.1 通道类型（`ood_gemm_channel_t`）
+### 4.1 Channel types (`ood_gemm_channel_t`)
 
-| 枚举值 | 数值 | 说明与所需输入矩阵 |
+| Enum | Value | Notes and required input matrices |
 | :--- | :--- | :--- |
-| `OOD_GEMM_CH_AUTO` | `0` | 按 `ood_gemm_probe_channels()` 实测结果自动选最快通道 |
-| `OOD_GEMM_CH_FP32` | `1` | 原生 FP32 FMA 微核（需提供 `A_f32`, `B_f32`） |
-| `OOD_GEMM_CH_FP16_NATIVE` | `2` | 原生 FP16 FMA + `K_sub=32` FP32 累加（需提供 `A_f16`, `B_f16`） |
-| `OOD_GEMM_CH_DUAL_I8` | `3` | 零预打包流式 Dual-INT8 残差拆分（FP32 或 FP16 输入均可） |
-| `OOD_GEMM_CH_I8` | `4` | 零预打包流式单层 INT8（最高吞吐，量化误差较高，需 `A_f32`, `B_f32`） |
-| `OOD_GEMM_CH_CUSTOM` | `5` | 外部加速器自定义列切片回调（如 Vulkan/OpenCL GPU 或 NPU），必须配置 `custom_fn` |
+| `OOD_GEMM_CH_AUTO` | `0` | Pick the fastest channel automatically from `ood_gemm_probe_channels()` results |
+| `OOD_GEMM_CH_FP32` | `1` | Native FP32 FMA micro-kernel (requires `A_f32`, `B_f32`) |
+| `OOD_GEMM_CH_FP16_NATIVE` | `2` | Native FP16 FMA with `K_sub=32` FP32 accumulation (requires `A_f16`, `B_f16`) |
+| `OOD_GEMM_CH_DUAL_I8` | `3` | Zero-prepack streaming Dual-INT8 residual split (accepts FP32 or FP16 input) |
+| `OOD_GEMM_CH_I8` | `4` | Zero-prepack streaming single-layer INT8 (highest throughput, larger quantization error; requires `A_f32`, `B_f32`) |
+| `OOD_GEMM_CH_CUSTOM` | `5` | External accelerator column-slice callback (e.g. Vulkan/OpenCL GPU or NPU); `custom_fn` is required |
 
-### 4.2 通道描述符配置（`ood_gemm_channel_desc_t`）
+### 4.2 Channel descriptor (`ood_gemm_channel_desc_t`)
 
-| 字段 | 默认值（传 `0`） | 调优建议 |
+| Field | Default (pass `0`) | Tuning advice |
 | :--- | :--- | :--- |
-| `channel` | `OOD_GEMM_CH_AUTO` | 按上述枚举选择具体通道 |
-| `custom_fn` | `NULL` | 仅当 `channel == OOD_GEMM_CH_CUSTOM` 时必填，负责计算列区间 `[j0, j0 + nc)` |
-| `user_ctx` | `NULL` | 透传给 `custom_fn` 的上下文指针（如 Vulkan/OpenCL 命令队列与缓冲区句柄） |
-| `min_tile_n` | `32` | 单次最小领取列数；对齐到微核 `NR`（16 或 32）可避免尾部零碎分块 |
-| `max_tile_n` | `128` | 单次最大领取列数；大矩阵（`N >= 2048`）可放宽至 `256`，GPU 通道可设更大以摊薄提交延迟 |
-| `initial_gops` | `0.0`（自动探针） | 初始算力权重（GOPS）。CPU 通道留 `0.0` 自动用 `<1ms` 探针值；GPU/NPU 自定义通道建议填实测 GOPS 以加速首轮均衡 |
+| `channel` | `OOD_GEMM_CH_AUTO` | Select the channel from the enum above |
+| `custom_fn` | `NULL` | Required only when `channel == OOD_GEMM_CH_CUSTOM`; computes the column range `[j0, j0 + nc)` |
+| `user_ctx` | `NULL` | Context pointer passed through to `custom_fn` (e.g. Vulkan/OpenCL command queue and buffers) |
+| `min_tile_n` | `32` | Minimum columns claimed per tile; align to the micro-kernel `NR` (16 or 32) to avoid ragged tail tiles |
+| `max_tile_n` | `128` | Maximum columns claimed per tile; raise to `256` for large matrices (`N >= 2048`); GPU lanes can go larger to amortize submission latency |
+| `initial_gops` | `0.0` (auto probe) | Initial compute weight (GOPS). Leave `0.0` on CPU lanes to use the `<1ms` probe; for GPU/NPU custom lanes, fill in the measured GOPS to speed up the first-round balance |
 
-### 4.3 多通道矩乘完整配置示例
+### 4.3 Complete multi-channel GEMM example
 
 ```c
 #include "ood.h"
 #include "ood_gemm.h"
 
-/* 1. 启动时或首次调用前探测各通道真实 GOPS（内部 pthread_once 缓存，耗时 <1ms） */
+/* 1. Probe the real GOPS of each channel at startup or before first use
+      (cached internally with pthread_once, takes <1ms) */
 ood_gemm_probe_result_t probe;
 ood_gemm_probe_channels(&probe);
 
-/* 2. 配置异构通道：例如 1 条原生 FP16 通道 + 1 条 Dual-INT8 通道 + 1 条外部 GPU 通道 */
+/* 2. Configure heterogeneous lanes: e.g. one native FP16 lane,
+      one Dual-INT8 lane, and one external GPU lane */
 ood_gemm_channel_desc_t lanes[3] = {
     { .channel = OOD_GEMM_CH_FP16_NATIVE, .min_tile_n = 32, .max_tile_n = 128 },
     { .channel = OOD_GEMM_CH_DUAL_I8,     .min_tile_n = 32, .max_tile_n = 128 },
@@ -180,7 +192,7 @@ ood_gemm_channel_desc_t lanes[3] = {
       .user_ctx = gpu_ctx, .min_tile_n = 64, .max_tile_n = 256, .initial_gops = 800.0 }
 };
 
-/* 3. 并发执行并获取各通道列数、耗时与尾步不均衡度 */
+/* 3. Run concurrently and retrieve per-lane columns, wall time and tail imbalance */
 ood_mchan_stats_t stats;
 ood_gemm_multichannel(
     ood_cpu_global(),
@@ -193,77 +205,83 @@ ood_gemm_multichannel(
 );
 ```
 
-## 5. 超级大乱序（N 通道自适应流）配置
+## 5. Super-OoO (N-channel adaptive stream) configuration
 
-对于非 GEMM 的任意异构并行计算（例如大小核 CPU + GPU/NPU 协同处理帧块、物理粒子或批处理任务），直接使用 `include/ood_hetero.h` 中的 `ood_mchan_run()`。
+For arbitrary non-GEMM heterogeneous parallel work (e.g. frame blocks, physics particles, or
+batched tasks split across big.little CPUs and GPU/NPU), use `ood_mchan_run()` from
+`include/ood_hetero.h`.
 
-### 5.1 通道配置（`ood_mchan_lane_t`）
+### 5.1 Lane configuration (`ood_mchan_lane_t`)
 
-| 字段 | 说明 | 调优建议 |
+| Field | Meaning | Tuning advice |
 | :--- | :--- | :--- |
-| `fn` | 通道执行回调 `void fn(uint32_t lane_id, size_t begin, size_t end, void *ctx)` | 每次被调度器分配一个无锁区间 `[begin, end)` |
-| `user_ctx` | 透传给该通道的私有上下文 | 各通道可持有独立的缓存或设备句柄 |
-| `min_chunk` | 最小领取粒度（`0` 默认为 `1`） | 控制尾步衰减下限；CPU 建议 `16`–`64`，高延迟 GPU 建议 `128`–`512` |
-| `max_chunk` | 最大领取粒度（`0` 自动按剩余量切分） | 限制单次最大领取量，防止某通道启动过慢时锁死大块数据 |
-| `initial_rate` | 初始预估吞吐（`items/ms`，`0` 表示首块实测后再更新 EMA） | 若已知大小核或 CPU/GPU 速度比（如 `1:4`），预填初始值可让首轮分块就接近平衡 |
+| `fn` | Lane callback `void fn(uint32_t lane_id, size_t begin, size_t end, void *ctx)` | Each call receives a lock-free range `[begin, end)` assigned by the scheduler |
+| `user_ctx` | Private context passed through to the lane | Each lane may hold its own cache or device handle |
+| `min_chunk` | Minimum claim granularity (`0` defaults to `1`) | Controls the tail-decay floor; 16-64 for CPU, 128-512 for high-latency GPUs |
+| `max_chunk` | Maximum claim granularity (`0` splits by remaining work) | Bounds a single claim so a slow-starting lane cannot lock up a large range |
+| `initial_rate` | Initial throughput estimate (`items/ms`; `0` learns from the first chunk via EMA) | If the speed ratio between lanes is known (e.g. `1:4`), prefilling it makes the first round nearly balanced |
 
-执行结束后，可通过 `ood_mchan_stats_t` 检查 `lane_items_done[i]`、`lane_wall_ms[i]` 与 `tail_imbalance_pct`（健康值通常在 **5% 以内**；若长期高于 15%，调小慢通道的 `min_chunk` 和 `max_chunk`）。
+After the run, inspect `ood_mchan_stats_t`: `lane_items_done[i]`, `lane_wall_ms[i]` and
+`tail_imbalance_pct` (healthy values are typically **below 5%**; if it stays above 15%, lower the
+slow lane's `min_chunk` and `max_chunk`).
 
-## 6. 超级 SIMD 与硬件/加速器探测配置
+## 6. Super-SIMD and hardware / accelerator probe configuration
 
-### 6.1 ISA 能力与宽度自动选型
+### 6.1 ISA capability and width selection
 
-调用 `ood_ssimd_probe_caps()` 可在零开销下获取编译目标的全部向量能力：
+`ood_ssimd_probe_caps()` returns all vector capabilities of the compile target at zero cost:
 
-- `recommended_width`：AVX-512 返回 **`128`**，AVX2 / ARM NEON 返回 **`64`**，标量回退返回 **`32`**。定义 `OOD_SSIMD_DEFINE_RUNNER(NAME, STATE_T, W, FETCH_BATCH, ...)` 时，`W` 建议与该值对齐（`128` 或 `64`），以兼顾 L1D 缓存命中率与分支压缩效率。
-- `vnni_macs_per_inst`：AVX-512 VNNI = `64`，ARM `i8mm` = `32`，ARM `dotprod`/AVX2 = `16`，ARMv8.0 NEON = `8`，标量 = `4`。
-- `fp16_macs_per_inst`：AVX-512-FP16 = `32`，ARMv8.2-FP16 = `8`，其余 = `0`。
+- `recommended_width`: AVX-512 returns **`128`**, AVX2 / ARM NEON returns **`64`**, scalar fallback returns **`32`**. When defining `OOD_SSIMD_DEFINE_RUNNER(NAME, STATE_T, W, FETCH_BATCH, ...)`, align `W` with this value (`128` or `64`) to balance L1D hit rate and branch compression efficiency.
+- `vnni_macs_per_inst`: AVX-512 VNNI = `64`, ARM `i8mm` = `32`, ARM `dotprod` / AVX2 = `16`, ARMv8.0 NEON = `8`, scalar = `4`.
+- `fp16_macs_per_inst`: AVX-512-FP16 = `32`, ARMv8.2-FP16 = `8`, otherwise `0`.
 
-### 6.2 加速器设备节点探测与权限判读
+### 6.2 Accelerator device-node probing and permission interpretation
 
-调用 `ood_ssimd_probe_accel_nodes()` 通过标准 `access()` 探测 Linux/Android 可用硬件节点：
+`ood_ssimd_probe_accel_nodes()` probes available Linux / Android hardware nodes using the standard
+`access()` call:
 
-| 返回字段 | 探测路径 | 权限含义与建议接入方式 |
+| Field | Probed path | Permission meaning and suggested integration |
 | :--- | :--- | :--- |
-| `has_drm_render` | `/dev/dri/renderD128`（R/W） | 桌面/服务器 AMD/Intel/Mesa GPU 可直接走 Vulkan / OpenCL 接入 `OOD_GEMM_CH_CUSTOM` |
-| `has_kgsl_gpu` | `/dev/kgsl-3d0`（R/W） | Android 高通 Adreno GPU 无需 root，可直接 `dlopen` `libOpenCL.so` 或 `vulkan.adreno.so` 接入 |
-| `has_linux_accel` | `/dev/accel/accel0`（R/W） | Linux Intel NPU / AMD XDNA 设备可用 |
-| `has_rknpu` | `/dev/rknpu`（R/W） | 瑞芯微 Rockchip NPU 可用 |
-| `has_qcom_dsp_rw` | `/dev/fastrpc-cdsp` 或 `/dev/adsprpc-smd`（R/W） | 高通 Hexagon DSP/NPU 可直接走 FastRPC (`libcdsprpc.so`) |
-| `has_qcom_dsp_ro` | `/dev/adsprpc-smd` 仅可读 | 节点存在但被 Android `system:system` 锁死（如非 root Termux）；无法直连 FastRPC，需改走 Adreno GPU 或 Android App 层的 NNAPI |
-| `has_mtk_apu` | `/dev/apusys`（R/W） | 联发科 APU 可用 |
-| `has_android_nnapi` | `/system/lib64/libneuralnetworks.so`（R） | 系统存在 NNAPI 运行库（通常需在 Android App 进程上下文中调用） |
+| `has_drm_render` | `/dev/dri/renderD128` (R/W) | Desktop/server AMD/Intel/Mesa GPU; integrate via Vulkan / OpenCL into `OOD_GEMM_CH_CUSTOM` |
+| `has_kgsl_gpu` | `/dev/kgsl-3d0` (R/W) | Android Qualcomm Adreno GPU, usable without root; `dlopen` `libOpenCL.so` or `vulkan.adreno.so` |
+| `has_linux_accel` | `/dev/accel/accel0` (R/W) | Linux Intel NPU / AMD XDNA devices |
+| `has_rknpu` | `/dev/rknpu` (R/W) | Rockchip NPU |
+| `has_qcom_dsp_rw` | `/dev/fastrpc-cdsp` or `/dev/adsprpc-smd` (R/W) | Qualcomm Hexagon DSP/NPU, usable via FastRPC (`libcdsprpc.so`) |
+| `has_qcom_dsp_ro` | `/dev/adsprpc-smd` read-only | Node exists but is locked to Android `system:system` (e.g. non-root Termux); FastRPC is not usable — use the Adreno GPU or NNAPI from an Android app instead |
+| `has_mtk_apu` | `/dev/apusys` (R/W) | MediaTek APU |
+| `has_android_nnapi` | `/system/lib64/libneuralnetworks.so` (R) | NNAPI runtime present (usually callable only from an Android app process) |
 
-### 6.3 将超级 SIMD 接入 N 通道异构流
+### 6.3 Wiring Super-SIMD into N-lane streams
 
-当需要在多条异构通道上协同运行带长尾分支的弹性 Super-SIMD 计算时，使用 `v0.9.6` 新增的 `NAME##_run_mchan_lane_ws()`：
+To run elastic Super-SIMD work with long-tail branches across multiple heterogeneous lanes, use the
+`NAME##_run_mchan_lane_ws()` helper added in `v0.9.6`:
 
 ```c
 ood_mchan_stream_t stream;
 ood_mchan_stream_init(&stream, total_items, num_lanes);
 
-/* 在 ood_cpu_parallel_team 的每个 worker 回调中调用 */
+/* Called from each worker callback of ood_cpu_parallel_team */
 my_runner_run_mchan_lane_ws(
     &stream,
     lane_id,
-    min_chunk,   /* 例如 128 */
-    max_chunk,   /* 例如 2048 */
-    ws,          /* 由 my_runner_ws_create(pool) 预分配的工作区 */
+    min_chunk,   /* e.g. 128 */
+    max_chunk,   /* e.g. 2048 */
+    ws,          /* workspace preallocated by my_runner_ws_create(pool) */
     user_ctx,
     &lane_stats
 );
 ```
 
-## 7. 典型设备配置速查与排错
+## 7. Per-device quick reference and troubleshooting
 
-### 7.1 Android Termux（骁龙 865 / 870，SM8250）
+### 7.1 Android Termux (Snapdragon 865 / 870, SM8250)
 
-- **编译命令**：`make CC=clang CFLAGS="-O3 -march=armv8.2-a+fp16+dotprod -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -pthread -Iinclude" libood.a test`
-- **推荐通道组合**：CPU 端优先启用 `OOD_GEMM_CH_FP16_NATIVE` 与 `OOD_GEMM_CH_DUAL_I8`；由于 `/dev/kgsl-3d0` 为 `0666` 可读写，可将 Adreno 650 的 OpenCL/Vulkan 切片接入 `OOD_GEMM_CH_CUSTOM`。
-- **关于 NPU（Hexagon 698）**：若 `has_qcom_dsp_ro == true` 而 `has_qcom_dsp_rw == false`（`/dev/adsprpc-smd` 权限 `0664 system:system`），非 root 的 Termux 进程无法直接打开该设备，切勿强行调用 `libcdsprpc.so`，直接走 CPU 多通道 + Adreno GPU 即可。
+- **Build command**: `make CC=clang CFLAGS="-O3 -march=armv8.2-a+fp16+dotprod -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -pthread -Iinclude" libood.a test`
+- **Recommended lanes**: on the CPU side prefer `OOD_GEMM_CH_FP16_NATIVE` and `OOD_GEMM_CH_DUAL_I8`; since `/dev/kgsl-3d0` is `0666` (read/write), Adreno 650 OpenCL/Vulkan slices can be attached via `OOD_GEMM_CH_CUSTOM`.
+- **About the NPU (Hexagon 698)**: if `has_qcom_dsp_ro == true` and `has_qcom_dsp_rw == false` (`/dev/adsprpc-smd` has permissions `0664 system:system`), a non-root Termux process cannot open the device directly. Do not force a `libcdsprpc.so` call; use CPU multi-channel lanes plus the Adreno GPU instead.
 
-### 7.2 常见问题排查
+### 7.2 Common troubleshooting
 
-- **Guest 程序启用 `libood_engine.so` 后线程数变少**：这是预期行为，引擎默认 `--fakecpu=1` 将多核收拢给 `libood` 统一大乱序调度；如确认目标程序自带优良多线程且无需收拢，启动时加 `--raw-cpus`（或 `OOD_FAKE_CPU=0`）。
-- **单核上混合两条 GEMM 通道反而不如单通道**：同核内同时跑两条 GEMM 会撞 L1D 加载端口墙；多通道矩乘应配置为**跨核 / 跨设备**并发（每个通道占独立 EU 或独立 GPU/NPU），不要把两条重访存 GEMM 挤在同一个物理核内。
-- **短小矩阵或轻量循环出现负加速**：小矩阵（如 `M,N,K < 64`）或每项耗时极低（`< 110 ns`）的循环会被原子领取与唤醒开销抵消；保持 `OOD_POLICY_AUTO` 与默认 `OOD_ROB_MIN_NS_PER_OP`，让 `libood` 自动走顺序/静态快路径即可。
+- **The guest program reports fewer threads after enabling `libood_engine.so`**: this is expected. The engine defaults to `--fakecpu=1`, collapsing multiple cores into `libood`'s unified Big-OoO scheduler. If the target program has good threading and does not need collapsing, pass `--raw-cpus` (or `OOD_FAKE_CPU=0`).
+- **Two GEMM channels on one core can be slower than one**: running two GEMM lanes on the same core saturates the L1D load ports. Multi-channel GEMM should be configured across cores / devices (each lane owns an independent EU or GPU/NPU); do not pack two memory-heavy GEMMs onto the same physical core.
+- **Negative speedup on small matrices or lightweight loops**: small matrices (e.g. `M,N,K < 64`) or loops with very low per-item cost (`< 110 ns`) are outweighed by atomic claim and wakeup overhead. Keep `OOD_POLICY_AUTO` and the default `OOD_ROB_MIN_NS_PER_OP` so `libood` takes the sequential/static fast path automatically.

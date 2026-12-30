@@ -1,5 +1,5 @@
 /*
- * libood v0.7 - Software-Defined Elastic Super-SIMD Engine (弹性超级 SIMD)
+ * libood v0.7 - Software-Defined Elastic Super-SIMD Engine (Elastic Super-SIMD)
  *
  * v0.7 Full Feature Set:
  *   1. Tiny Zero-Pool Direct Fast Path:

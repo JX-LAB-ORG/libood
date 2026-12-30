@@ -1,5 +1,5 @@
 /*
- * libood v0.7 - Heterogeneous Unified Super-SIMD Dispatcher (CPU + GPU 异构统一调度器)
+ * libood v0.7 - Heterogeneous Unified Super-SIMD Dispatcher (Unified CPU + GPU Heterogeneous Scheduler)
  *
  * Unifies CPU Elastic Super-SIMD workers and GPU Warp-Regen / Persistent Tensor-Core
  * workers onto shared lock-free streams with:

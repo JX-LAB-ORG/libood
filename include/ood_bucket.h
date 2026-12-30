@@ -1,5 +1,5 @@
 /*
- * libood v0.5 - Wavefront Multi-Branch Bucketing Super-SIMD (多分支分桶超级 SIMD)
+ * libood v0.5 - Wavefront Multi-Branch Bucketing Super-SIMD (Multi-Branch Wavefront Bucketing Super-SIMD)
  *
  * v0.5 Upgrade:
  *   - Eliminates global atomic cursor contention by dispatching item ranges via

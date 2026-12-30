@@ -1,0 +1,8 @@
+# Build outputs
+*.o
+*.a
+*.so
+
+# Built test / benchmark binaries (root of the tree; sources live in tests/)
+/test_*
+/bench_*

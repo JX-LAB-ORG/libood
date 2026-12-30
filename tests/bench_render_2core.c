@@ -362,9 +362,9 @@ static void run_res(ood_cpu_pool_t *pool, obj_mesh_t *objs, int W, int H, int fr
     printf("\n=== Real 3D Software Render: %dx%d | 65,536 Tris | Z-Buffer + Lighting (%d frames) ===\n", W, H, frames);
     printf("  1-Core Baseline : %5.2f ms/frame | %6.1f FPS | CPU=%.0f%%/200%%\n",
            ms_1c, fps_1c, (cpu_1c / wall_1c) * 100.0);
-    printf("  2-Core libood   : %5.2f ms/frame | %6.1f FPS | Speedup=%.2fx | Max CPU=%.0f%%/200%% (%.1f%%整机)\n",
+    printf("  2-Core libood   : %5.2f ms/frame | %6.1f FPS | Speedup=%.2fx | Max CPU=%.0f%%/200%% (%.1f%% machine-wide)\n",
            ms_2c, fps_2c, ms_1c / ms_2c, util_2c_total, util_2c_total * 0.5);
-    printf("  60 FPS 锁帧估算 : 整机 CPU 占用 ≈ %.1f%% (120 FPS ≈ %.1f%%) | BIT-EXACT=%d\n",
+    printf("  60 FPS frame-cap est: machine-wide CPU usage = %.1f%% (120 FPS = %.1f%%) | BIT-EXACT=%d\n",
            cpu_at_60fps, cpu_at_60fps * 2.0, hash_1c == hash_2c);
 
     for (int i = 0; i < ntiles; i++) free(rc.bins[i].tri_idx);
