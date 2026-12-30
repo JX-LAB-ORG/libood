@@ -49,7 +49,13 @@ extern ood_cpu_pool_t *ood_engine_shared_pool(void);
 #include <sys/auxv.h>
 
 extern char **environ;
+#if defined(__GLIBC__)
 extern struct r_debug _r_debug;
+#else
+/* musl's runtime linker keeps no r_debug block; a private zeroed one lets
+ * the engine build and run on musl toolchains (g_rdebug stays NULL-r_map). */
+struct r_debug _r_debug;
+#endif
 
 #define PAGE_SIZE_U64 4096ull
 #define PAGE_DOWN(x)  ((x) & ~(PAGE_SIZE_U64 - 1ull))
@@ -122,6 +128,9 @@ static inline long ood_sys_sched_setaffinity(int pid, size_t cpusetsize, const v
 #endif
 
 #if defined(__aarch64__)
+#ifndef R_AARCH64_IRELATIVE
+#define R_AARCH64_IRELATIVE 1032  /* missing from musl/Alpine elf.h */
+#endif
 #define OOD_ELF_MACHINE   EM_AARCH64
 #define OOD_R_NONE        R_AARCH64_NONE
 #define OOD_R_RELATIVE    R_AARCH64_RELATIVE

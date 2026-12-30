@@ -1111,3 +1111,14 @@ __asm__(
     ".size ood_engine_entry, .-ood_engine_entry\n"
 );
 #endif
+
+#ifdef OOD_ENGINE_STANDALONE
+/* Standalone launcher (`make libood`): a normal main() lets a musl loader run
+ * the engine via `ld-musl --library-path <dir> libood ...`, which it cannot do
+ * for the custom-entry shared object form.  argv/envp sit on the initial stack
+ * exactly as ood_engine_main expects. */
+int main(int argc, char **argv) {
+    ood_engine_main(argc, argv);
+    return 0;
+}
+#endif
