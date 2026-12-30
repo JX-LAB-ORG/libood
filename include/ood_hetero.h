@@ -216,6 +216,145 @@ ood_status_t ood_hetero_run_dualq(
     ood_hetero_stats_t            *out_stats
 );
 
+/* =========================================================================
+ * v0.9.6: N-Lane Multi-Channel Lock-Free EMA + Guided Tail-Decay Stream
+ *
+ * Generalizes 2-way CPU/GPU hetero scheduling to up to OOD_MCHAN_MAX_LANES
+ * heterogeneous compute channels (e.g. Big-Core VNNI/i8mm, Little-Core FP16,
+ * ARMv8.0 NEON INT8, Adreno/Vulkan GPU, Hexagon/Accel NPU) sharing one
+ * lock-free cursor with live per-lane EMA throughput & synchronized tail finish.
+ * ========================================================================= */
+#define OOD_MCHAN_MAX_LANES 16u
+
+typedef struct {
+    _Alignas(OOD_CACHELINE_SIZE) _Atomic size_t   items_done;
+    _Alignas(OOD_CACHELINE_SIZE) _Atomic uint64_t chunks;
+    /* Fixed-point EMA throughput in (items * 1024) / ms (0 = unmeasured) */
+    _Alignas(OOD_CACHELINE_SIZE) _Atomic uint64_t rate_fp;
+} ood_mchan_lane_state_t;
+
+typedef struct {
+    size_t   total_items;
+    uint32_t num_lanes;
+    _Alignas(OOD_CACHELINE_SIZE) _Atomic size_t cursor;
+    ood_mchan_lane_state_t lanes[OOD_MCHAN_MAX_LANES];
+} ood_mchan_stream_t;
+
+static inline void ood_mchan_stream_init(ood_mchan_stream_t *s, size_t total_items, uint32_t num_lanes) {
+    if (num_lanes == 0u) num_lanes = 1u;
+    if (num_lanes > OOD_MCHAN_MAX_LANES) num_lanes = OOD_MCHAN_MAX_LANES;
+    s->total_items = total_items;
+    s->num_lanes   = num_lanes;
+    atomic_init(&s->cursor, 0u);
+    for (uint32_t i = 0; i < OOD_MCHAN_MAX_LANES; i++) {
+        atomic_init(&s->lanes[i].items_done, 0u);
+        atomic_init(&s->lanes[i].chunks, 0u);
+        atomic_init(&s->lanes[i].rate_fp, 0u);
+    }
+}
+
+/* Optional: pre-seed a lane's initial throughput weight (e.g. from startup probe) */
+static inline void ood_mchan_seed_rate(ood_mchan_stream_t *s, uint32_t lane_id, double items_per_ms) {
+    if (!s || lane_id >= s->num_lanes || items_per_ms <= 0.0) return;
+    uint64_t fp = (uint64_t)(items_per_ms * 1024.0);
+    if (fp == 0u) fp = 1u;
+    atomic_store_explicit(&s->lanes[lane_id].rate_fp, fp, memory_order_relaxed);
+}
+
+static inline void ood_mchan_record_progress(
+    ood_mchan_stream_t *s,
+    uint32_t            lane_id,
+    size_t              items_done,
+    double              elapsed_ms
+) {
+    if (!s || lane_id >= s->num_lanes || items_done == 0u) return;
+    atomic_fetch_add_explicit(&s->lanes[lane_id].items_done, items_done, memory_order_relaxed);
+    atomic_fetch_add_explicit(&s->lanes[lane_id].chunks, 1u, memory_order_relaxed);
+    if (elapsed_ms < 1e-4) elapsed_ms = 1e-4;
+    uint64_t sample = (uint64_t)(((double)items_done * 1024.0) / elapsed_ms);
+    if (sample == 0u) sample = 1u;
+    uint64_t prev = atomic_load_explicit(&s->lanes[lane_id].rate_fp, memory_order_relaxed);
+    uint64_t next = (prev == 0u) ? sample : ((prev * 3ull + sample) >> 2);
+    atomic_store_explicit(&s->lanes[lane_id].rate_fp, next, memory_order_relaxed);
+}
+
+/* Lock-free N-lane EMA + Guided Tail-Decay adaptive claim */
+static inline bool ood_mchan_claim_adaptive(
+    ood_mchan_stream_t *s,
+    uint32_t            lane_id,
+    size_t              min_chunk,
+    size_t              max_chunk,
+    size_t             *out_begin,
+    size_t             *out_end
+) {
+    if (!s || lane_id >= s->num_lanes) return false;
+    if (min_chunk == 0u) min_chunk = 1u;
+    if (max_chunk < min_chunk) max_chunk = min_chunk;
+
+    size_t cur = atomic_load_explicit(&s->cursor, memory_order_relaxed);
+    while (cur < s->total_items) {
+        size_t rem = s->total_items - cur;
+        uint64_t r_me = atomic_load_explicit(&s->lanes[lane_id].rate_fp, memory_order_relaxed);
+        uint64_t r_sum = 0u;
+        uint32_t measured = 0u;
+        for (uint32_t i = 0; i < s->num_lanes; i++) {
+            uint64_t ri = atomic_load_explicit(&s->lanes[i].rate_fp, memory_order_relaxed);
+            if (ri > 0u) { r_sum += ri; measured++; }
+        }
+        size_t want = max_chunk;
+        if (r_me > 0u && r_sum > 0u && measured >= 2u) {
+            double share = (double)r_me / (double)r_sum;
+            size_t guided = (size_t)((double)rem * share * 0.5);
+            if (guided < want) want = guided;
+        } else {
+            size_t div = (s->num_lanes > 1u) ? ((size_t)s->num_lanes * 2u) : 2u;
+            size_t guided = rem / div;
+            if (guided < want) want = guided;
+        }
+        if (want < min_chunk) want = min_chunk;
+        if (want > rem)       want = rem;
+
+        size_t next = cur + want;
+        if (atomic_compare_exchange_weak_explicit(
+                &s->cursor, &cur, next,
+                memory_order_relaxed, memory_order_relaxed)) {
+            *out_begin = cur;
+            *out_end   = next;
+            return true;
+        }
+    }
+    return false;
+}
+
+typedef void (*ood_mchan_lane_fn)(uint32_t lane_id, size_t begin, size_t end, void *user_ctx);
+
+typedef struct {
+    ood_mchan_lane_fn fn;
+    void             *user_ctx;
+    size_t            min_chunk;      /* 0 = auto (1) */
+    size_t            max_chunk;      /* 0 = auto */
+    double            initial_rate;   /* Optional pre-seeded items/ms (0 = unseeded) */
+} ood_mchan_lane_t;
+
+typedef struct {
+    uint32_t num_lanes;
+    size_t   lane_items_done[OOD_MCHAN_MAX_LANES];
+    uint64_t lane_chunks[OOD_MCHAN_MAX_LANES];
+    double   lane_wall_ms[OOD_MCHAN_MAX_LANES];
+    double   wall_ms;
+    double   tail_imbalance_pct; /* (max_lane_ms - min_lane_ms) / wall_ms * 100 */
+} ood_mchan_stats_t;
+
+/* Execute `num_lanes` heterogeneous channels concurrently on the unified Big-CPU EU pool
+ * (zero ad-hoc pthread_create) over one lock-free EMA + Guided Tail-Decay stream. */
+ood_status_t ood_mchan_run(
+    ood_cpu_pool_t          *pool,
+    size_t                   total_items,
+    const ood_mchan_lane_t  *lanes,
+    uint32_t                 num_lanes,
+    ood_mchan_stats_t       *out_stats
+);
+
 #ifdef __cplusplus
 }
 #endif

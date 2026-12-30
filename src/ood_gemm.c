@@ -4648,11 +4648,6 @@ void ood_gemm_f32_dual_i8_stream(
 #define OOD_F16_NR   32
 #define OOD_F16_KSUB 32
 
-#if defined(OOD_GEMM_FORCE_NATIVE_F16) || !( \
-    (defined(__AVX512VNNI__) && defined(__AVX512F__)) || \
-    (defined(__aarch64__) && (defined(__ARM_FEATURE_MATMUL_INT8) || defined(__ARM_FEATURE_DOTPROD))) \
-)
-
 static void ood_stream_pack_B_f16_native(
     int kc, int nc, ood_gemm_trans_t transB,
     const uint16_t *B, int ldb,
@@ -5085,7 +5080,19 @@ static void ood_gemm_f16_native_dispatch(
         ood_f16_native_worker(0, 0, n_ntiles, &ctx);
     }
 }
-#endif
+
+void ood_gemm_f16_native(
+    ood_cpu_pool_t *pool,
+    ood_gemm_trans_t transA, ood_gemm_trans_t transB,
+    int M, int N, int K,
+    float alpha,
+    const uint16_t *A_f16, int lda,
+    const uint16_t *B_f16, int ldb,
+    float beta,
+    float *C_f32, int ldc
+) {
+    ood_gemm_f16_native_dispatch(pool, transA, transB, M, N, K, alpha, A_f16, lda, B_f16, ldb, beta, C_f32, ldc);
+}
 
 void ood_gemm_f16(
     ood_cpu_pool_t *pool,
@@ -5105,4 +5112,221 @@ void ood_gemm_f16(
 #else
     ood_gemm_f16_native_dispatch(pool, transA, transB, M, N, K, alpha, A_f16, lda, B_f16, ldb, beta, C_f32, ldc);
 #endif
+}
+
+
+/* =========================================================================
+ * v0.9.6: <1ms Startup Real-GEMM Channel Probe & N-Lane Multi-Channel GEMM
+ * ========================================================================= */
+static inline double ood_gemm_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec * 1e-6;
+}
+
+static pthread_once_t          g_gemm_probe_once = PTHREAD_ONCE_INIT;
+static ood_gemm_probe_result_t g_gemm_probe_cached;
+
+static void ood_gemm_probe_run_once(void) {
+    const int P = 64;
+    const int REPS = 8;
+    const double ops = (double)REPS * 2.0 * (double)P * (double)P * (double)P;
+    float    Af[64 * 64], Bf[64 * 64], Cf[64 * 64];
+    uint16_t Ah[64 * 64], Bh[64 * 64];
+    for (int i = 0; i < P * P; i++) {
+        float va = ((float)((i * 37) % 101) - 50.0f) * 0.02f;
+        float vb = ((float)((i * 53) % 101) - 50.0f) * 0.02f;
+        Af[i] = va; Bf[i] = vb;
+        Ah[i] = ood_f32_to_f16_scalar(va);
+        Bh[i] = ood_f32_to_f16_scalar(vb);
+    }
+
+    double t_all0 = ood_gemm_now_ms();
+    /* Per-channel warmup so TLS scratch / icache / SIMD freq are steady-state */
+    ood_gemm_f32(NULL, OOD_GEMM_NO_TRANS, OOD_GEMM_NO_TRANS, P, P, P, 1.0f, Af, P, Bf, P, 0.0f, Cf, P);
+    double t0 = ood_gemm_now_ms();
+    for (int r = 0; r < REPS; r++)
+        ood_gemm_f32(NULL, OOD_GEMM_NO_TRANS, OOD_GEMM_NO_TRANS, P, P, P, 1.0f, Af, P, Bf, P, 0.0f, Cf, P);
+    double dt_f32 = ood_gemm_now_ms() - t0;
+
+    ood_gemm_f16_native(NULL, OOD_GEMM_NO_TRANS, OOD_GEMM_NO_TRANS, P, P, P, 1.0f, Ah, P, Bh, P, 0.0f, Cf, P);
+    t0 = ood_gemm_now_ms();
+    for (int r = 0; r < REPS; r++)
+        ood_gemm_f16_native(NULL, OOD_GEMM_NO_TRANS, OOD_GEMM_NO_TRANS, P, P, P, 1.0f, Ah, P, Bh, P, 0.0f, Cf, P);
+    double dt_f16 = ood_gemm_now_ms() - t0;
+
+    ood_gemm_f32_dual_i8_stream(NULL, OOD_GEMM_NO_TRANS, OOD_GEMM_NO_TRANS, P, P, P, 1.0f, Af, P, Bf, P, 0.0f, Cf, P, 1);
+    t0 = ood_gemm_now_ms();
+    for (int r = 0; r < REPS; r++)
+        ood_gemm_f32_dual_i8_stream(NULL, OOD_GEMM_NO_TRANS, OOD_GEMM_NO_TRANS, P, P, P, 1.0f, Af, P, Bf, P, 0.0f, Cf, P, 1);
+    double dt_dual = ood_gemm_now_ms() - t0;
+
+    ood_gemm_f32_dual_i8_stream(NULL, OOD_GEMM_NO_TRANS, OOD_GEMM_NO_TRANS, P, P, P, 1.0f, Af, P, Bf, P, 0.0f, Cf, P, 0);
+    t0 = ood_gemm_now_ms();
+    for (int r = 0; r < REPS; r++)
+        ood_gemm_f32_dual_i8_stream(NULL, OOD_GEMM_NO_TRANS, OOD_GEMM_NO_TRANS, P, P, P, 1.0f, Af, P, Bf, P, 0.0f, Cf, P, 0);
+    double dt_i8 = ood_gemm_now_ms() - t0;
+
+    if (dt_f32  < 1e-4) dt_f32  = 1e-4;
+    if (dt_f16  < 1e-4) dt_f16  = 1e-4;
+    if (dt_dual < 1e-4) dt_dual = 1e-4;
+    if (dt_i8   < 1e-4) dt_i8   = 1e-4;
+
+    g_gemm_probe_cached.gops_fp32        = ops / (dt_f32  * 1e6);
+    g_gemm_probe_cached.gops_fp16_native = ops / (dt_f16  * 1e6);
+    g_gemm_probe_cached.gops_dual_i8     = ops / (dt_dual * 1e6);
+    g_gemm_probe_cached.gops_i8          = ops / (dt_i8   * 1e6);
+    g_gemm_probe_cached.best_f32_channel = (g_gemm_probe_cached.gops_dual_i8 > g_gemm_probe_cached.gops_fp32)
+        ? OOD_GEMM_CH_DUAL_I8 : OOD_GEMM_CH_FP32;
+    g_gemm_probe_cached.best_f16_channel = (g_gemm_probe_cached.gops_fp16_native >= g_gemm_probe_cached.gops_dual_i8)
+        ? OOD_GEMM_CH_FP16_NATIVE : OOD_GEMM_CH_DUAL_I8;
+    g_gemm_probe_cached.best_i8_channel  = (g_gemm_probe_cached.gops_i8 >= g_gemm_probe_cached.gops_fp32)
+        ? OOD_GEMM_CH_I8 : OOD_GEMM_CH_FP32;
+    g_gemm_probe_cached.probe_ms = ood_gemm_now_ms() - t_all0;
+}
+
+void ood_gemm_probe_channels(ood_gemm_probe_result_t *out) {
+    pthread_once(&g_gemm_probe_once, ood_gemm_probe_run_once);
+    if (out) *out = g_gemm_probe_cached;
+}
+
+typedef struct {
+    ood_gemm_trans_t               transA, transB;
+    int                            M, N, K;
+    float                          alpha, beta;
+    const float                   *A_f32;
+    const uint16_t                *A_f16;
+    int                            lda;
+    const float                   *B_f32;
+    const uint16_t                *B_f16;
+    int                            ldb;
+    float                         *C_f32;
+    int                            ldc;
+    const ood_gemm_channel_desc_t *descs;
+    ood_gemm_probe_result_t        probe;
+} ood_gemm_mc_ctx_t;
+
+static void ood_gemm_mc_lane_fn(uint32_t lane_id, size_t begin, size_t end, void *vctx) {
+    const ood_gemm_mc_ctx_t *g = (const ood_gemm_mc_ctx_t *)vctx;
+    int j0 = (int)begin;
+    int nc = (int)(end - begin);
+    if (nc <= 0) return;
+
+    const ood_gemm_channel_desc_t *d = &g->descs[lane_id];
+    ood_gemm_channel_t ch = d->channel;
+    if (ch == OOD_GEMM_CH_AUTO) {
+        if (g->A_f16 && g->B_f16) ch = g->probe.best_f16_channel;
+        else                      ch = g->probe.best_f32_channel;
+    }
+
+    float *C_sub = g->C_f32 + j0;
+    if (ch == OOD_GEMM_CH_CUSTOM && d->custom_fn) {
+        d->custom_fn(lane_id, g->M, nc, g->K, j0, g->transA, g->transB,
+                     g->alpha, g->beta,
+                     g->A_f32, g->A_f16, g->lda,
+                     g->B_f32, g->B_f16, g->ldb,
+                     g->C_f32, g->ldc, d->user_ctx);
+        return;
+    }
+
+    if (ch == OOD_GEMM_CH_FP16_NATIVE && g->A_f16 && g->B_f16) {
+        const uint16_t *B_sub = (g->transB == OOD_GEMM_NO_TRANS)
+            ? (g->B_f16 + j0) : (g->B_f16 + (size_t)j0 * (size_t)g->ldb);
+        ood_gemm_f16_native(NULL, g->transA, g->transB, g->M, nc, g->K,
+                            g->alpha, g->A_f16, g->lda, B_sub, g->ldb,
+                            g->beta, C_sub, g->ldc);
+    } else if (ch == OOD_GEMM_CH_DUAL_I8) {
+        if (g->A_f16 && g->B_f16 && !(g->A_f32 && g->B_f32)) {
+            const uint16_t *B_sub = (g->transB == OOD_GEMM_NO_TRANS)
+                ? (g->B_f16 + j0) : (g->B_f16 + (size_t)j0 * (size_t)g->ldb);
+            ood_gemm_stream_dispatch(NULL, g->transA, g->transB, g->M, nc, g->K,
+                                     g->alpha, g->A_f16, g->lda, B_sub, g->ldb,
+                                     g->beta, C_sub, g->ldc, 1, 1);
+        } else if (g->A_f32 && g->B_f32) {
+            const float *B_sub = (g->transB == OOD_GEMM_NO_TRANS)
+                ? (g->B_f32 + j0) : (g->B_f32 + (size_t)j0 * (size_t)g->ldb);
+            ood_gemm_f32_dual_i8_stream(NULL, g->transA, g->transB, g->M, nc, g->K,
+                                        g->alpha, g->A_f32, g->lda, B_sub, g->ldb,
+                                        g->beta, C_sub, g->ldc, 1);
+        }
+    } else if (ch == OOD_GEMM_CH_I8 && g->A_f32 && g->B_f32) {
+        const float *B_sub = (g->transB == OOD_GEMM_NO_TRANS)
+            ? (g->B_f32 + j0) : (g->B_f32 + (size_t)j0 * (size_t)g->ldb);
+        ood_gemm_f32_dual_i8_stream(NULL, g->transA, g->transB, g->M, nc, g->K,
+                                    g->alpha, g->A_f32, g->lda, B_sub, g->ldb,
+                                    g->beta, C_sub, g->ldc, 0);
+    } else if (g->A_f32 && g->B_f32) {
+        const float *B_sub = (g->transB == OOD_GEMM_NO_TRANS)
+            ? (g->B_f32 + j0) : (g->B_f32 + (size_t)j0 * (size_t)g->ldb);
+        ood_gemm_f32(NULL, g->transA, g->transB, g->M, nc, g->K,
+                     g->alpha, g->A_f32, g->lda, B_sub, g->ldb,
+                     g->beta, C_sub, g->ldc);
+    } else if (g->A_f16 && g->B_f16) {
+        const uint16_t *B_sub = (g->transB == OOD_GEMM_NO_TRANS)
+            ? (g->B_f16 + j0) : (g->B_f16 + (size_t)j0 * (size_t)g->ldb);
+        ood_gemm_f16_native(NULL, g->transA, g->transB, g->M, nc, g->K,
+                            g->alpha, g->A_f16, g->lda, B_sub, g->ldb,
+                            g->beta, C_sub, g->ldc);
+    }
+}
+
+ood_status_t ood_gemm_multichannel(
+    ood_cpu_pool_t                *pool,
+    ood_gemm_trans_t               transA, ood_gemm_trans_t transB,
+    int M, int N, int K,
+    float alpha,
+    const float *A_f32, const uint16_t *A_f16, int lda,
+    const float *B_f32, const uint16_t *B_f16, int ldb,
+    float beta,
+    float *C_f32, int ldc,
+    const ood_gemm_channel_desc_t *lanes,
+    uint32_t                       num_lanes,
+    ood_mchan_stats_t             *out_stats
+) {
+    if (!C_f32 || !lanes || num_lanes == 0u || num_lanes > OOD_MCHAN_MAX_LANES) {
+        return OOD_ERR_INVALID_ARG;
+    }
+    if (M <= 0 || N <= 0) return OOD_OK;
+    if (K <= 0 || alpha == 0.0f) {
+        for (int i = 0; i < M; i++) {
+            float *cr = C_f32 + (size_t)i * (size_t)ldc;
+            if (beta == 0.0f) memset(cr, 0, (size_t)N * sizeof(float));
+            else if (beta != 1.0f) for (int j = 0; j < N; j++) cr[j] *= beta;
+        }
+        return OOD_OK;
+    }
+
+    ood_gemm_probe_result_t probe;
+    ood_gemm_probe_channels(&probe);
+
+    ood_gemm_mc_ctx_t ctx = {
+        .transA = transA, .transB = transB,
+        .M = M, .N = N, .K = K,
+        .alpha = alpha, .beta = beta,
+        .A_f32 = A_f32, .A_f16 = A_f16, .lda = lda,
+        .B_f32 = B_f32, .B_f16 = B_f16, .ldb = ldb,
+        .C_f32 = C_f32, .ldc = ldc,
+        .descs = lanes, .probe = probe
+    };
+
+    ood_mchan_lane_t mlanes[OOD_MCHAN_MAX_LANES];
+    double ops_per_col = 2.0 * (double)M * (double)K;
+    for (uint32_t i = 0; i < num_lanes; i++) {
+        double gops = lanes[i].initial_gops;
+        if (gops <= 0.0) {
+            ood_gemm_channel_t ch = lanes[i].channel;
+            if (ch == OOD_GEMM_CH_AUTO) ch = (A_f16 && B_f16) ? probe.best_f16_channel : probe.best_f32_channel;
+            if      (ch == OOD_GEMM_CH_FP16_NATIVE) gops = probe.gops_fp16_native;
+            else if (ch == OOD_GEMM_CH_DUAL_I8)     gops = probe.gops_dual_i8;
+            else if (ch == OOD_GEMM_CH_I8)          gops = probe.gops_i8;
+            else if (ch == OOD_GEMM_CH_FP32)        gops = probe.gops_fp32;
+        }
+        mlanes[i].fn           = ood_gemm_mc_lane_fn;
+        mlanes[i].user_ctx     = &ctx;
+        mlanes[i].min_chunk    = lanes[i].min_tile_n ? (size_t)lanes[i].min_tile_n : 32u;
+        mlanes[i].max_chunk    = lanes[i].max_tile_n ? (size_t)lanes[i].max_tile_n : 128u;
+        mlanes[i].initial_rate = (gops > 0.0 && ops_per_col > 0.0) ? ((gops * 1e6) / ops_per_col) : 0.0;
+    }
+
+    return ood_mchan_run(pool, (size_t)N, mlanes, num_lanes, out_stats);
 }

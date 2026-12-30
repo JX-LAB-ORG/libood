@@ -321,6 +321,88 @@ void ood_gemm_bool(
     uint64_t *C_bits, int ldc_words
 );
 
+/* =========================================================================
+ * v0.9.6: Native FP16 Streaming Entry, <1ms Startup Channel Probe &
+ *         N-Lane Multi-Channel Heterogeneous GEMM (`ood_gemm_multichannel`)
+ * ========================================================================= */
+
+/* Native zero-quantization FP16 streaming GEMM (ARMv8.2-FP16 / AVX-512-FP16 /
+ * AVX2+F16C / NEON FP32 fallback) with K_sub=32 chunked FP32 accumulation. */
+void ood_gemm_f16_native(
+    ood_cpu_pool_t *pool,
+    ood_gemm_trans_t transA, ood_gemm_trans_t transB,
+    int M, int N, int K,
+    float alpha,
+    const uint16_t *A_f16, int lda,
+    const uint16_t *B_f16, int ldb,
+    float beta,
+    float *C_f32, int ldc
+);
+
+typedef enum {
+    OOD_GEMM_CH_AUTO        = 0, /* Select fastest probed channel for the input type */
+    OOD_GEMM_CH_FP32        = 1, /* Native FP32 FMA (AVX-512 / AVX2 / NEON) */
+    OOD_GEMM_CH_FP16_NATIVE = 2, /* Native FP16 FMA + K-chunked FP32 acc */
+    OOD_GEMM_CH_DUAL_I8     = 3, /* Streaming Dual-INT8 (VNNI / i8mm / dotprod / ARMv8.0) */
+    OOD_GEMM_CH_I8          = 4, /* Streaming Single-INT8 (fast quantized) */
+    OOD_GEMM_CH_CUSTOM      = 5  /* External accelerator lane (GPU Vulkan/OpenCL/CUDA or NPU) */
+} ood_gemm_channel_t;
+
+typedef struct {
+    double             gops_fp32;
+    double             gops_fp16_native;
+    double             gops_dual_i8;
+    double             gops_i8;
+    ood_gemm_channel_t best_f32_channel;
+    ood_gemm_channel_t best_f16_channel;
+    ood_gemm_channel_t best_i8_channel;
+    double             probe_ms;
+} ood_gemm_probe_result_t;
+
+/* Run (and cache via pthread_once) a <1ms real 64x64x64 L1-hot GEMM micro-probe
+ * across all available CPU channels to measure true GOPS and rank channels. */
+void ood_gemm_probe_channels(ood_gemm_probe_result_t *out);
+
+/* Custom accelerator callback for a column slice [j0, j0 + nc) of C[M x N]. */
+typedef void (*ood_gemm_custom_slice_fn)(
+    uint32_t lane_id,
+    int M, int nc, int K,
+    int j0,
+    ood_gemm_trans_t transA, ood_gemm_trans_t transB,
+    float alpha, float beta,
+    const float *A_f32, const uint16_t *A_f16, int lda,
+    const float *B_f32, const uint16_t *B_f16, int ldb,
+    float *C_f32, int ldc,
+    void *user_ctx
+);
+
+typedef struct {
+    ood_gemm_channel_t       channel;
+    ood_gemm_custom_slice_fn custom_fn;    /* Required when channel == OOD_GEMM_CH_CUSTOM */
+    void                    *user_ctx;
+    int                      min_tile_n;   /* 0 = auto (32) */
+    int                      max_tile_n;   /* 0 = auto (128) */
+    double                   initial_gops; /* 0 = auto from ood_gemm_probe_channels() */
+} ood_gemm_channel_desc_t;
+
+/* Execute C[M x N] = alpha * op(A) * op(B) + beta * C concurrently across `num_lanes`
+ * heterogeneous channels (e.g. VNNI + Native FP16 + FP32 + GPU/NPU custom lane)
+ * via `ood_mchan_run` (zero ad-hoc pthread_create, live EMA + Guided Tail-Decay).
+ * Provide A_f32/B_f32 for FP32/Dual-I8/I8 lanes and/or A_f16/B_f16 for FP16 lanes. */
+ood_status_t ood_gemm_multichannel(
+    ood_cpu_pool_t                *pool,
+    ood_gemm_trans_t               transA, ood_gemm_trans_t transB,
+    int M, int N, int K,
+    float alpha,
+    const float *A_f32, const uint16_t *A_f16, int lda,
+    const float *B_f32, const uint16_t *B_f16, int ldb,
+    float beta,
+    float *C_f32, int ldc,
+    const ood_gemm_channel_desc_t *lanes,
+    uint32_t                       num_lanes,
+    ood_mchan_stats_t             *out_stats
+);
+
 #ifdef __cplusplus
 }
 #endif

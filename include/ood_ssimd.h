@@ -34,6 +34,9 @@
 #include <string.h>
 #include <stdatomic.h>
 #include <time.h>
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 
 #if defined(__AVX512BW__) || defined(__AVX512F__) || defined(__AVX512VNNI__) || defined(__AVX2__)
 #include <immintrin.h>
@@ -57,12 +60,17 @@ typedef struct {
     bool     has_avx512f;
     bool     has_avx512bw;
     bool     has_avx512_vnni;
+    bool     has_avx512_fp16;
     bool     has_avx2;
+    bool     has_f16c;
     bool     has_neon;
+    bool     has_arm_fp16;
+    bool     has_arm_dotprod;
     bool     has_arm_i8mm;
     bool     has_sve2;
-    uint32_t recommended_width;   /* 128 (AVX-512), 64 (AVX2/ARM64 i8mm), 32 (scalar/NEON) */
-    uint32_t vnni_macs_per_inst;  /* 64 (AVX-512 VNNI), 16 (AVX2/ARM64 i8mm), 4 (scalar) */
+    uint32_t recommended_width;   /* 128 (AVX-512), 64 (AVX2/NEON), 32 (scalar) */
+    uint32_t vnni_macs_per_inst;  /* 64 (AVX-512 VNNI), 32 (ARM i8mm), 16 (dotprod/AVX2), 8 (ARMv8.0 NEON), 4 (scalar) */
+    uint32_t fp16_macs_per_inst;  /* 32 (AVX-512-FP16), 8 (ARMv8.2-FP16), 0 (none) */
 } ood_ssimd_caps_t;
 
 static inline ood_ssimd_caps_t ood_ssimd_probe_caps(void) {
@@ -77,11 +85,23 @@ static inline ood_ssimd_caps_t ood_ssimd_probe_caps(void) {
 #if defined(__AVX512VNNI__)
     c.has_avx512_vnni = true;
 #endif
+#if defined(__AVX512FP16__)
+    c.has_avx512_fp16 = true;
+#endif
 #if defined(__AVX2__)
     c.has_avx2 = true;
 #endif
+#if defined(__F16C__)
+    c.has_f16c = true;
+#endif
 #if defined(__aarch64__) || defined(__ARM_NEON)
     c.has_neon = true;
+#endif
+#if defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+    c.has_arm_fp16 = true;
+#endif
+#if defined(__ARM_FEATURE_DOTPROD)
+    c.has_arm_dotprod = true;
 #endif
 #if defined(__ARM_FEATURE_MATMUL_INT8)
     c.has_arm_i8mm = true;
@@ -90,19 +110,52 @@ static inline ood_ssimd_caps_t ood_ssimd_probe_caps(void) {
     c.has_sve2 = true;
 #endif
     if (c.has_avx512f) {
-        c.recommended_width = 128u;
+        c.recommended_width  = 128u;
         c.vnni_macs_per_inst = c.has_avx512_vnni ? 64u : 16u;
-    } else if (c.has_avx2 || c.has_arm_i8mm) {
-        c.recommended_width = 64u;
+        c.fp16_macs_per_inst = c.has_avx512_fp16 ? 32u : 0u;
+    } else if (c.has_avx2) {
+        c.recommended_width  = 64u;
         c.vnni_macs_per_inst = 16u;
+        c.fp16_macs_per_inst = 0u;
     } else if (c.has_neon) {
-        c.recommended_width = 64u;
-        c.vnni_macs_per_inst = 4u;
+        c.recommended_width  = 64u;
+        c.vnni_macs_per_inst = c.has_arm_i8mm ? 32u : (c.has_arm_dotprod ? 16u : 8u);
+        c.fp16_macs_per_inst = c.has_arm_fp16 ? 8u : 0u;
     } else {
-        c.recommended_width = 32u;
+        c.recommended_width  = 32u;
         c.vnni_macs_per_inst = 4u;
+        c.fp16_macs_per_inst = 0u;
     }
     return c;
+}
+
+/* v0.9.6: Zero-dependency runtime probe for accessible GPU / NPU device nodes (Linux/Android). */
+typedef struct {
+    bool has_drm_render;    /* /dev/dri/renderD128 (R/W: AMD/Intel/Mesa GPU) */
+    bool has_kgsl_gpu;      /* /dev/kgsl-3d0       (R/W: Qualcomm Adreno GPU) */
+    bool has_linux_accel;   /* /dev/accel/accel0   (R/W: Intel NPU / AMD XDNA) */
+    bool has_rknpu;         /* /dev/rknpu          (R/W: Rockchip NPU) */
+    bool has_qcom_dsp_rw;   /* /dev/fastrpc-cdsp or /dev/adsprpc-smd (R/W) */
+    bool has_qcom_dsp_ro;   /* /dev/adsprpc-smd exists (read-only / needs NNAPI or root) */
+    bool has_mtk_apu;       /* /dev/apusys         (R/W: MediaTek APU) */
+    bool has_android_nnapi; /* /system/lib64/libneuralnetworks.so readable */
+} ood_ssimd_accel_nodes_t;
+
+static inline ood_ssimd_accel_nodes_t ood_ssimd_probe_accel_nodes(void) {
+    ood_ssimd_accel_nodes_t a;
+    memset(&a, 0, sizeof(a));
+#if !defined(_WIN32)
+    a.has_drm_render    = (access("/dev/dri/renderD128", R_OK | W_OK) == 0);
+    a.has_kgsl_gpu      = (access("/dev/kgsl-3d0", R_OK | W_OK) == 0);
+    a.has_linux_accel   = (access("/dev/accel/accel0", R_OK | W_OK) == 0);
+    a.has_rknpu         = (access("/dev/rknpu", R_OK | W_OK) == 0);
+    a.has_qcom_dsp_rw   = (access("/dev/fastrpc-cdsp", R_OK | W_OK) == 0) ||
+                          (access("/dev/adsprpc-smd", R_OK | W_OK) == 0);
+    a.has_qcom_dsp_ro   = (!a.has_qcom_dsp_rw) && (access("/dev/adsprpc-smd", R_OK) == 0);
+    a.has_mtk_apu       = (access("/dev/apusys", R_OK | W_OK) == 0);
+    a.has_android_nnapi = (access("/system/lib64/libneuralnetworks.so", R_OK) == 0);
+#endif
+    return a;
 }
 
 typedef struct {
@@ -690,6 +743,51 @@ static inline ood_status_t NAME##_run_hetero_ws( \
         out_stats->effective_utilization = (sl > 0) ? ((double)ex / (double)sl) : 0.0; \
     } \
     return st; \
+} \
+/* v0.9.6: Run one Elastic Super-SIMD lane inside an N-lane `ood_mchan_stream_t`,
+ * keeping all W ROB lanes saturated across EMA-adaptive chunks without mid-stream drain. */ \
+static inline ood_status_t NAME##_run_mchan_lane_ws( \
+    NAME##_ws_t        *ws, \
+    uint32_t            ws_slot, \
+    ood_mchan_stream_t *mstream, \
+    uint32_t            lane_id, \
+    size_t              min_chunk, \
+    size_t              max_chunk, \
+    void               *user_ctx, \
+    ood_ssimd_stats_t  *out_stats \
+) { \
+    if (!ws || !ws->wstates || !mstream || ws_slot >= ws->num_threads) return OOD_ERR_INVALID_ARG; \
+    if (out_stats) memset(out_stats, 0, sizeof(*out_stats)); \
+    ws->wstates[ws_slot].active = 0; \
+    ws->wstates[ws_slot].initialized = 0; \
+    ws->wstates[ws_slot].loc_steps = 0; \
+    ws->wstates[ws_slot].loc_slots = 0; \
+    ws->wstates[ws_slot].loc_refills = 0; \
+    NAME##_ctx_t rc = { \
+        .user_ctx = user_ctx, .wstates = ws->wstates, .num_threads = ws->num_threads, \
+        .hstream = NULL, .h_min_chunk = 0, .h_max_chunk = 0 \
+    }; \
+    size_t min_c = min_chunk ? min_chunk : (size_t)(W); \
+    size_t max_c = max_chunk ? max_chunk : (size_t)(FETCH_BATCH); \
+    size_t cb = 0, ce = 0, total_done = 0; \
+    while (ood_mchan_claim_adaptive(mstream, lane_id, min_c, max_c, &cb, &ce)) { \
+        double t0 = ood_ssimd_now_ms(); \
+        NAME##_chunk_worker(ws_slot, cb, ce, &rc); \
+        double dt = ood_ssimd_now_ms() - t0; \
+        ood_mchan_record_progress(mstream, lane_id, ce - cb, dt); \
+        total_done += (ce - cb); \
+    } \
+    NAME##_epilogue_drain(ws_slot, &rc); \
+    if (out_stats) { \
+        uint64_t ex = ws->wstates[ws_slot].loc_steps; \
+        uint64_t sl = ws->wstates[ws_slot].loc_slots; \
+        out_stats->total_items = total_done; \
+        out_stats->total_steps_executed = ex; \
+        out_stats->total_lane_slots = sl; \
+        out_stats->total_refills = ws->wstates[ws_slot].loc_refills; \
+        out_stats->effective_utilization = (sl > 0) ? ((double)ex / (double)sl) : 0.0; \
+    } \
+    return OOD_OK; \
 } \
 static inline ood_status_t NAME##_run_ws(ood_cpu_pool_t *pool, NAME##_ws_t *ws, size_t total_items, void *user_ctx, ood_ssimd_stats_t *out_stats) { \
     if (!ws || !ws->wstates) return OOD_ERR_INVALID_ARG; \

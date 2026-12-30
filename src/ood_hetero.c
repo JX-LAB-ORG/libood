@@ -394,3 +394,103 @@ ood_status_t ood_hetero_run_dualq(
     free(heavy_ids);
     return OOD_OK;
 }
+
+/* =========================================================================
+ * 3. N-Lane Multi-Channel Unified Orchestrator (`ood_mchan_run`)
+ * ========================================================================= */
+typedef struct {
+    ood_mchan_stream_t      *stream;
+    const ood_mchan_lane_t  *lanes;
+    uint32_t                 num_lanes;
+    double                   lane_wall_ms[OOD_MCHAN_MAX_LANES];
+} mchan_run_ctx_t;
+
+static void mchan_exec_lane(uint32_t lane_id, mchan_run_ctx_t *mc) {
+    const ood_mchan_lane_t *ln = &mc->lanes[lane_id];
+    if (!ln->fn) {
+        mc->lane_wall_ms[lane_id] = 0.0;
+        return;
+    }
+    size_t min_c = ln->min_chunk ? ln->min_chunk : 1u;
+    size_t max_c = ln->max_chunk ? ln->max_chunk : min_c;
+    if (max_c < min_c) max_c = min_c;
+
+    double t0 = hetero_now_ms();
+    size_t begin = 0u, end = 0u;
+    while (ood_mchan_claim_adaptive(mc->stream, lane_id, min_c, max_c, &begin, &end)) {
+        double c0 = hetero_now_ms();
+        ln->fn(lane_id, begin, end, ln->user_ctx);
+        double dt = hetero_now_ms() - c0;
+        ood_mchan_record_progress(mc->stream, lane_id, end - begin, dt);
+    }
+    mc->lane_wall_ms[lane_id] = hetero_now_ms() - t0;
+}
+
+static void mchan_team_worker(uint32_t wid, size_t begin_idx, size_t end_idx, void *arg) {
+    (void)begin_idx;
+    (void)end_idx;
+    mchan_run_ctx_t *mc = (mchan_run_ctx_t *)arg;
+    if (wid < mc->num_lanes) {
+        mchan_exec_lane(wid, mc);
+    }
+}
+
+ood_status_t ood_mchan_run(
+    ood_cpu_pool_t          *pool,
+    size_t                   total_items,
+    const ood_mchan_lane_t  *lanes,
+    uint32_t                 num_lanes,
+    ood_mchan_stats_t       *out_stats
+) {
+    if (!lanes || num_lanes == 0u || num_lanes > OOD_MCHAN_MAX_LANES) {
+        return OOD_ERR_INVALID_ARG;
+    }
+    if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
+    if (total_items == 0u) return OOD_OK;
+
+    ood_mchan_stream_t stream;
+    ood_mchan_stream_init(&stream, total_items, num_lanes);
+    for (uint32_t i = 0; i < num_lanes; i++) {
+        if (lanes[i].initial_rate > 0.0) {
+            ood_mchan_seed_rate(&stream, i, lanes[i].initial_rate);
+        }
+    }
+
+    mchan_run_ctx_t mc;
+    memset(&mc, 0, sizeof(mc));
+    mc.stream    = &stream;
+    mc.lanes     = lanes;
+    mc.num_lanes = num_lanes;
+
+    ood_cpu_pool_t *p = pool ? pool : ood_cpu_global();
+    uint32_t nt = p ? ood_cpu_num_threads(p) : 1u;
+
+    double t0 = hetero_now_ms();
+    if (num_lanes == 1u || !p || nt <= 1u) {
+        mchan_exec_lane(0u, &mc);
+    } else {
+        uint32_t active = (num_lanes < nt) ? num_lanes : nt;
+        ood_cpu_parallel_team(p, active, mchan_team_worker, &mc);
+    }
+    double wall_ms = hetero_now_ms() - t0;
+
+    if (out_stats) {
+        out_stats->num_lanes = num_lanes;
+        out_stats->wall_ms   = wall_ms;
+        double min_ms = 1e30, max_ms = 0.0;
+        uint32_t ran = 0u;
+        for (uint32_t i = 0; i < num_lanes; i++) {
+            out_stats->lane_items_done[i] = atomic_load_explicit(&stream.lanes[i].items_done, memory_order_relaxed);
+            out_stats->lane_chunks[i]     = atomic_load_explicit(&stream.lanes[i].chunks, memory_order_relaxed);
+            out_stats->lane_wall_ms[i]    = mc.lane_wall_ms[i];
+            if (out_stats->lane_items_done[i] > 0u) {
+                if (mc.lane_wall_ms[i] < min_ms) min_ms = mc.lane_wall_ms[i];
+                if (mc.lane_wall_ms[i] > max_ms) max_ms = mc.lane_wall_ms[i];
+                ran++;
+            }
+        }
+        out_stats->tail_imbalance_pct = (ran >= 2u && wall_ms > 1e-6)
+            ? (100.0 * (max_ms - min_ms) / wall_ms) : 0.0;
+    }
+    return OOD_OK;
+}
