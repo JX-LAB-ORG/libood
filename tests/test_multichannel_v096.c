@@ -187,8 +187,8 @@ int main(void) {
     double t_1c_fp32 = now_ms() - t0;
 
     ood_gemm_channel_desc_t lanes2[2] = {
-        { .channel = OOD_GEMM_CH_FP16_NATIVE, .min_tile_n = 32, .max_tile_n = 128 },
-        { .channel = OOD_GEMM_CH_DUAL_I8,     .min_tile_n = 32, .max_tile_n = 128 }
+        { .channel = OOD_GEMM_CH_FP16_NATIVE },
+        { .channel = OOD_GEMM_CH_DUAL_I8     }
     };
     ood_mchan_stats_t mst2;
     t0 = now_ms();

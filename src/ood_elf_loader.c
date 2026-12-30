@@ -1064,6 +1064,11 @@ static void ood_gemm_dispatch_cabi(
      * + alpha/beta + strided lda/ldb/ldc on brand-new one-shot matrices. */
     int min_m = (g_gemm_mode == 2) ? 64 : ((tb == OOD_GEMM_TRANS) ? 128 : 192);
     bool stream_worthwhile = (M >= min_m && N >= 256 && K >= 256);
+    if (g_gemm_mode == 1 && stream_worthwhile) {
+        ood_gemm_probe_result_t pr;
+        ood_gemm_probe_channels(&pr);
+        if (pr.best_f32_channel != OOD_GEMM_CH_DUAL_I8) stream_worthwhile = false;
+    }
     if (g_gemm_mode == 0 || !stream_worthwhile || alpha == 0.0f) {
         ood_gemm_f32(pool, ta, tb, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc);
         return;
