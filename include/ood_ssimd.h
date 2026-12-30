@@ -42,6 +42,9 @@
 #include <immintrin.h>
 #elif defined(__aarch64__) || defined(__ARM_NEON)
 #include <arm_neon.h>
+#if defined(__aarch64__) && defined(__linux__)
+#include <sys/auxv.h>
+#endif
 #endif
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -108,6 +111,20 @@ static inline ood_ssimd_caps_t ood_ssimd_probe_caps(void) {
 #endif
 #if defined(__ARM_FEATURE_SVE2)
     c.has_sve2 = true;
+#endif
+#if defined(__aarch64__) && defined(__linux__)
+    {
+        unsigned long hwcap = getauxval(AT_HWCAP);
+        if (hwcap & (1UL << 10)) c.has_arm_fp16    = true; /* HWCAP_ASIMDHP */
+        if (hwcap & (1UL << 20)) c.has_arm_dotprod = true; /* HWCAP_ASIMDDP */
+#ifdef AT_HWCAP2
+        unsigned long hwcap2 = getauxval(AT_HWCAP2);
+#else
+        unsigned long hwcap2 = getauxval(26UL);
+#endif
+        if (hwcap2 & (1UL << 1))  c.has_sve2     = true; /* HWCAP2_SVE2 */
+        if (hwcap2 & (1UL << 13)) c.has_arm_i8mm = true; /* HWCAP2_I8MM */
+    }
 #endif
     if (c.has_avx512f) {
         c.recommended_width  = 128u;
