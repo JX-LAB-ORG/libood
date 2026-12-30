@@ -1709,7 +1709,20 @@ typedef struct {
     int dual;
 } ood_i8_par_ctx_t;
 
-#if defined(__aarch64__) && (defined(__ARM_FEATURE_MATMUL_INT8) || defined(__ARM_FEATURE_DOTPROD))
+#if defined(__aarch64__)
+static inline int32x4_t ood_arm64_sdot_s32(int32x4_t acc, int8x16_t a, int8x16_t b) {
+#if defined(__ARM_FEATURE_DOTPROD)
+    return vdotq_s32(acc, a, b);
+#else
+    /* ARMv8.0-A baseline NEON (Cortex-A53/A57/A72): overflow-free 16-MAC s8*s8->s32 dot */
+    int16x8_t p_lo = vmull_s8(vget_low_s8(a), vget_low_s8(b));
+    int16x8_t p_hi = vmull_high_s8(a, b);
+    int32x4_t s_lo = vpaddlq_s16(p_lo);
+    int32x4_t s_hi = vpaddlq_s16(p_hi);
+    return vaddq_s32(acc, vpaddq_s32(s_lo, s_hi));
+#endif
+}
+
 static inline void uk_arm64_i8_f32_8x32(
     int k4, int dual,
     const int32_t *pa_hi, const int32_t *pa_lo,
@@ -1752,10 +1765,10 @@ static inline void uk_arm64_i8_f32_8x32(
                     ah[rr][3] = vusdotq_s32(ah[rr][3], uah, bh3);
 #else
                     int8x16_t sah = vreinterpretq_s8_u8(veorq_u8(uah, v_xor80));
-                    ah[rr][0] = vdotq_s32(ah[rr][0], sah, bh0);
-                    ah[rr][1] = vdotq_s32(ah[rr][1], sah, bh1);
-                    ah[rr][2] = vdotq_s32(ah[rr][2], sah, bh2);
-                    ah[rr][3] = vdotq_s32(ah[rr][3], sah, bh3);
+                    ah[rr][0] = ood_arm64_sdot_s32(ah[rr][0], sah, bh0);
+                    ah[rr][1] = ood_arm64_sdot_s32(ah[rr][1], sah, bh1);
+                    ah[rr][2] = ood_arm64_sdot_s32(ah[rr][2], sah, bh2);
+                    ah[rr][3] = ood_arm64_sdot_s32(ah[rr][3], sah, bh3);
 #endif
                 }
                 if (dual) {
@@ -1774,10 +1787,10 @@ static inline void uk_arm64_i8_f32_8x32(
 #else
                         int8x16_t sah = vreinterpretq_s8_u8(veorq_u8(uah, v_xor80));
                         int8x16_t sal = vreinterpretq_s8_u8(veorq_u8(ual, v_xor80));
-                        al[rr][0] = vdotq_s32(vdotq_s32(al[rr][0], sal, bh0), sah, bl0);
-                        al[rr][1] = vdotq_s32(vdotq_s32(al[rr][1], sal, bh1), sah, bl1);
-                        al[rr][2] = vdotq_s32(vdotq_s32(al[rr][2], sal, bh2), sah, bl2);
-                        al[rr][3] = vdotq_s32(vdotq_s32(al[rr][3], sal, bh3), sah, bl3);
+                        al[rr][0] = ood_arm64_sdot_s32(ood_arm64_sdot_s32(al[rr][0], sal, bh0), sah, bl0);
+                        al[rr][1] = ood_arm64_sdot_s32(ood_arm64_sdot_s32(al[rr][1], sal, bh1), sah, bl1);
+                        al[rr][2] = ood_arm64_sdot_s32(ood_arm64_sdot_s32(al[rr][2], sal, bh2), sah, bl2);
+                        al[rr][3] = ood_arm64_sdot_s32(ood_arm64_sdot_s32(al[rr][3], sal, bh3), sah, bl3);
 #endif
                     }
                     pal += OOD_I8_MR;
@@ -1881,8 +1894,8 @@ static void ood_i8_tile_worker(uint32_t wid, size_t begin, size_t end, void *vct
                                               pb_hi, pb_lo, cs_hi, cs_lo,
                                               g->s_hh, g->s_hl, g->beta, cptr, g->ldc, mr, nr);
                 }
-#elif defined(__aarch64__) && (defined(__ARM_FEATURE_MATMUL_INT8) || defined(__ARM_FEATURE_DOTPROD))
-                /* ARM64 NEON i8mm (vusdotq_s32) / dotprod (vdotq_s32) 4x16 tiled microkernel */
+#elif defined(__aarch64__)
+                /* ARM64 NEON i8mm / dotprod / ARMv8.0 vmull_s8 4x16 tiled microkernel */
                 const int32_t *pb_lo_base = g->dual ? (g->B_lo->data + b_off) : NULL;
                 const int32_t *cs_lo_base = g->dual ? (g->B_lo->colsum + j0 + jr) : NULL;
 #if !defined(__ARM_FEATURE_MATMUL_INT8)
@@ -1919,10 +1932,10 @@ static void ood_i8_tile_worker(uint32_t wid, size_t begin, size_t end, void *vct
                                 ah[rr][3] = vusdotq_s32(ah[rr][3], uah, bh3);
 #else
                                 int8x16_t sah = vreinterpretq_s8_u8(veorq_u8(uah, v_xor80));
-                                ah[rr][0] = vdotq_s32(ah[rr][0], sah, bh0);
-                                ah[rr][1] = vdotq_s32(ah[rr][1], sah, bh1);
-                                ah[rr][2] = vdotq_s32(ah[rr][2], sah, bh2);
-                                ah[rr][3] = vdotq_s32(ah[rr][3], sah, bh3);
+                                ah[rr][0] = ood_arm64_sdot_s32(ah[rr][0], sah, bh0);
+                                ah[rr][1] = ood_arm64_sdot_s32(ah[rr][1], sah, bh1);
+                                ah[rr][2] = ood_arm64_sdot_s32(ah[rr][2], sah, bh2);
+                                ah[rr][3] = ood_arm64_sdot_s32(ah[rr][3], sah, bh3);
 #endif
                             }
                             if (g->dual) {
@@ -1941,10 +1954,10 @@ static void ood_i8_tile_worker(uint32_t wid, size_t begin, size_t end, void *vct
 #else
                                     int8x16_t sah = vreinterpretq_s8_u8(veorq_u8(uah, v_xor80));
                                     int8x16_t sal = vreinterpretq_s8_u8(veorq_u8(ual, v_xor80));
-                                    al[rr][0] = vdotq_s32(vdotq_s32(al[rr][0], sal, bh0), sah, bl0);
-                                    al[rr][1] = vdotq_s32(vdotq_s32(al[rr][1], sal, bh1), sah, bl1);
-                                    al[rr][2] = vdotq_s32(vdotq_s32(al[rr][2], sal, bh2), sah, bl2);
-                                    al[rr][3] = vdotq_s32(vdotq_s32(al[rr][3], sal, bh3), sah, bl3);
+                                    al[rr][0] = ood_arm64_sdot_s32(ood_arm64_sdot_s32(al[rr][0], sal, bh0), sah, bl0);
+                                    al[rr][1] = ood_arm64_sdot_s32(ood_arm64_sdot_s32(al[rr][1], sal, bh1), sah, bl1);
+                                    al[rr][2] = ood_arm64_sdot_s32(ood_arm64_sdot_s32(al[rr][2], sal, bh2), sah, bl2);
+                                    al[rr][3] = ood_arm64_sdot_s32(ood_arm64_sdot_s32(al[rr][3], sal, bh3), sah, bl3);
 #endif
                                 }
                                 pal += OOD_I8_MR;
@@ -2948,7 +2961,7 @@ void ood_gemv_q4_slice_pc(
         const ood_q4_block16_t *blk = &B_pack->blocks[(size_t)np * (size_t)K_groups];
         ood_q4_panel16_dot_neon_i8mm(a32, K_groups, blk, sa, rem, c_f32 + j);
     }
-#elif defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+#elif defined(__aarch64__)
     const uint32_t *a32 = (const uint32_t *)a_u8;
     const uint8x16_t v_mask = vdupq_n_u8(0x0Fu);
     const int8x16_t  v_8    = vdupq_n_s8(8);
@@ -2972,14 +2985,14 @@ void ood_gemv_q4_slice_pc(
                 uint8x16_t n1 = vld1q_u8(nb + 16);
                 uint8x16_t n2 = vld1q_u8(nb + 32);
                 uint8x16_t n3 = vld1q_u8(nb + 48);
-                d0 = vdotq_s32(d0, al, vsubq_s8(vreinterpretq_s8_u8(vandq_u8(n0, v_mask)), v_8));
-                d0 = vdotq_s32(d0, ah, vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(n0, 4)),    v_8));
-                d1 = vdotq_s32(d1, al, vsubq_s8(vreinterpretq_s8_u8(vandq_u8(n1, v_mask)), v_8));
-                d1 = vdotq_s32(d1, ah, vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(n1, 4)),    v_8));
-                d2 = vdotq_s32(d2, al, vsubq_s8(vreinterpretq_s8_u8(vandq_u8(n2, v_mask)), v_8));
-                d2 = vdotq_s32(d2, ah, vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(n2, 4)),    v_8));
-                d3 = vdotq_s32(d3, al, vsubq_s8(vreinterpretq_s8_u8(vandq_u8(n3, v_mask)), v_8));
-                d3 = vdotq_s32(d3, ah, vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(n3, 4)),    v_8));
+                d0 = ood_arm64_sdot_s32(d0, al, vsubq_s8(vreinterpretq_s8_u8(vandq_u8(n0, v_mask)), v_8));
+                d0 = ood_arm64_sdot_s32(d0, ah, vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(n0, 4)),    v_8));
+                d1 = ood_arm64_sdot_s32(d1, al, vsubq_s8(vreinterpretq_s8_u8(vandq_u8(n1, v_mask)), v_8));
+                d1 = ood_arm64_sdot_s32(d1, ah, vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(n1, 4)),    v_8));
+                d2 = ood_arm64_sdot_s32(d2, al, vsubq_s8(vreinterpretq_s8_u8(vandq_u8(n2, v_mask)), v_8));
+                d2 = ood_arm64_sdot_s32(d2, ah, vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(n2, 4)),    v_8));
+                d3 = ood_arm64_sdot_s32(d3, al, vsubq_s8(vreinterpretq_s8_u8(vandq_u8(n3, v_mask)), v_8));
+                d3 = ood_arm64_sdot_s32(d3, ah, vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(n3, 4)),    v_8));
             }
             float sc[16];
             for (int c = 0; c < 16; c++) sc[c] = ood_fp16_to_f32_scalar(b->scales_f16[c]);
@@ -4528,7 +4541,7 @@ static void ood_si8_stream_worker(uint32_t wid, size_t begin, size_t end, void *
                                                       pb_h, pb_l, cs_h, cs_l,
                                                       s_hh, s_hl, k_beta, cptr, g->ldc, mr, nr);
                         }
-#elif defined(__aarch64__) && (defined(__ARM_FEATURE_MATMUL_INT8) || defined(__ARM_FEATURE_DOTPROD))
+#elif defined(__aarch64__)
                         uk_arm64_i8_f32_8x32(k4, g->dual, tls->pa_hi + a_off, tls->pa_lo + a_off,
                                              pb_h, pb_l, cs_h, cs_l,
                                              s_hh, s_hl, k_beta, NULL, NULL, cptr, g->ldc, mr, nr);
