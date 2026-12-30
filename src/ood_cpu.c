@@ -883,7 +883,7 @@ ood_status_t ood_cpu_parallel_for_ex(
         if (needed < (size_t)req_nt) req_nt = (uint32_t)needed;
     }
 
-    if (req_nt <= 1u || count < (size_t)req_nt * 2u) {
+    if (req_nt <= 1u || count < 2u || (grain == 0u && count < (size_t)req_nt * 2u)) {
         if (!epilogue || max_nt <= 1u) {
             atomic_fetch_add_explicit(&pool->stat_static_hits, 1, memory_order_relaxed);
             ood_cpu_pool_t *prev_pool = t_ood_in_pool;

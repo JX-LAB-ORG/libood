@@ -4600,8 +4600,14 @@ static void ood_gemm_stream_dispatch(
         return;
     }
     uint32_t nt = pool ? ood_cpu_num_threads(pool) : 1u;
-    int nc_step = (N >= (int)nt * OOD_SI8_NC) ? OOD_SI8_NC : 128;
-    if (nc_step > OOD_SI8_NC) nc_step = OOD_SI8_NC;
+    int nc_step = OOD_SI8_NC;
+    if (nt > 1u && N < (int)nt * OOD_SI8_NC) {
+        int fair = (N + (int)nt - 1) / (int)nt;
+        fair = (fair + 31) & ~31;
+        if (fair < 64) fair = 64;
+        if (fair > OOD_SI8_NC) fair = OOD_SI8_NC;
+        nc_step = fair;
+    }
     size_t n_ntiles = (size_t)((N + nc_step - 1) / nc_step);
     ood_si8_stream_ctx_t ctx = {
         .transA = transA, .transB = transB,
@@ -4611,7 +4617,7 @@ static void ood_gemm_stream_dispatch(
         .nc_step = nc_step, .dual = dual, .is_f16 = is_f16
     };
     if (pool && nt >= 2u && n_ntiles >= 2u) {
-        ood_dispatch_opts_t dopts = { .policy = OOD_POLICY_STEAL, .grain_size = 1, .expected_skew = 0 };
+        ood_dispatch_opts_t dopts = { .policy = OOD_POLICY_STATIC, .grain_size = 1, .expected_skew = 0 };
         ood_cpu_parallel_for(pool, n_ntiles, &dopts, ood_si8_stream_worker, &ctx);
     } else {
         ood_si8_stream_worker(0, 0, n_ntiles, &ctx);
@@ -5063,8 +5069,14 @@ static void ood_gemm_f16_native_dispatch(
         return;
     }
     uint32_t nt = pool ? ood_cpu_num_threads(pool) : 1u;
-    int nc_step = (N >= (int)nt * OOD_F16_NC) ? OOD_F16_NC : 128;
-    if (nc_step > OOD_F16_NC) nc_step = OOD_F16_NC;
+    int nc_step = OOD_F16_NC;
+    if (nt > 1u && N < (int)nt * OOD_F16_NC) {
+        int fair = (N + (int)nt - 1) / (int)nt;
+        fair = (fair + 31) & ~31;
+        if (fair < 64) fair = 64;
+        if (fair > OOD_F16_NC) fair = OOD_F16_NC;
+        nc_step = fair;
+    }
     size_t n_ntiles = (size_t)((N + nc_step - 1) / nc_step);
     ood_f16_native_ctx_t ctx = {
         .transA = transA, .transB = transB,
@@ -5074,7 +5086,7 @@ static void ood_gemm_f16_native_dispatch(
         .nc_step = nc_step
     };
     if (pool && nt >= 2u && n_ntiles >= 2u) {
-        ood_dispatch_opts_t dopts = { .policy = OOD_POLICY_STEAL, .grain_size = 1, .expected_skew = 0 };
+        ood_dispatch_opts_t dopts = { .policy = OOD_POLICY_STATIC, .grain_size = 1, .expected_skew = 0 };
         ood_cpu_parallel_for(pool, n_ntiles, &dopts, ood_f16_native_worker, &ctx);
     } else {
         ood_f16_native_worker(0, 0, n_ntiles, &ctx);
@@ -5104,10 +5116,11 @@ void ood_gemm_f16(
     float beta,
     float *C_f32, int ldc
 ) {
-#if !defined(OOD_GEMM_FORCE_NATIVE_F16) && ( \
-    (defined(__AVX512VNNI__) && defined(__AVX512F__)) || \
-    (defined(__aarch64__) && (defined(__ARM_FEATURE_MATMUL_INT8) || defined(__ARM_FEATURE_DOTPROD))) \
-)
+#if defined(OOD_GEMM_FORCE_NATIVE_F16) || defined(__AVX512FP16__) || \
+    (defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC))
+    ood_gemm_f16_native_dispatch(pool, transA, transB, M, N, K, alpha, A_f16, lda, B_f16, ldb, beta, C_f32, ldc);
+#elif (defined(__AVX512VNNI__) && defined(__AVX512F__)) || \
+      (defined(__aarch64__) && (defined(__ARM_FEATURE_MATMUL_INT8) || defined(__ARM_FEATURE_DOTPROD)))
     ood_gemm_stream_dispatch(pool, transA, transB, M, N, K, alpha, A_f16, lda, B_f16, ldb, beta, C_f32, ldc, 1, 1);
 #else
     ood_gemm_f16_native_dispatch(pool, transA, transB, M, N, K, alpha, A_f16, lda, B_f16, ldb, beta, C_f32, ldc);
@@ -5128,11 +5141,11 @@ static pthread_once_t          g_gemm_probe_once = PTHREAD_ONCE_INIT;
 static ood_gemm_probe_result_t g_gemm_probe_cached;
 
 static void ood_gemm_probe_run_once(void) {
-    const int P = 64;
-    const int REPS = 8;
+    const int P = 128;
+    const int REPS = 2;
     const double ops = (double)REPS * 2.0 * (double)P * (double)P * (double)P;
-    float    Af[64 * 64], Bf[64 * 64], Cf[64 * 64];
-    uint16_t Ah[64 * 64], Bh[64 * 64];
+    static _Alignas(64) float    Af[128 * 128], Bf[128 * 128], Cf[128 * 128];
+    static _Alignas(64) uint16_t Ah[128 * 128], Bh[128 * 128];
     for (int i = 0; i < P * P; i++) {
         float va = ((float)((i * 37) % 101) - 50.0f) * 0.02f;
         float vb = ((float)((i * 53) % 101) - 50.0f) * 0.02f;
@@ -5321,10 +5334,20 @@ ood_status_t ood_gemm_multichannel(
             else if (ch == OOD_GEMM_CH_I8)          gops = probe.gops_i8;
             else if (ch == OOD_GEMM_CH_FP32)        gops = probe.gops_fp32;
         }
+        size_t def_min = ((size_t)N >= (size_t)num_lanes * 1024u) ? 128u : 256u;
+        size_t def_max = 256u;
+        if ((size_t)N < (size_t)num_lanes * 256u) {
+            size_t fair = ((size_t)N + num_lanes - 1u) / num_lanes;
+            fair = (fair + 31u) & ~(size_t)31u; /* align to NR=32 */
+            if (fair < 32u) fair = 32u;
+            if (fair > 256u) fair = 256u;
+            def_min = fair;
+            def_max = fair;
+        }
         mlanes[i].fn           = ood_gemm_mc_lane_fn;
         mlanes[i].user_ctx     = &ctx;
-        mlanes[i].min_chunk    = lanes[i].min_tile_n ? (size_t)lanes[i].min_tile_n : 32u;
-        mlanes[i].max_chunk    = lanes[i].max_tile_n ? (size_t)lanes[i].max_tile_n : 128u;
+        mlanes[i].min_chunk    = lanes[i].min_tile_n ? (size_t)lanes[i].min_tile_n : def_min;
+        mlanes[i].max_chunk    = lanes[i].max_tile_n ? (size_t)lanes[i].max_tile_n : def_max;
         mlanes[i].initial_rate = (gops > 0.0 && ops_per_col > 0.0) ? ((gops * 1e6) / ops_per_col) : 0.0;
     }
 
