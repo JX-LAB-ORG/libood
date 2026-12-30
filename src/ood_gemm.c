@@ -1902,7 +1902,6 @@ static inline void uk_avx2_i8_f32_8x32(
     float *cptr, int ldc, int mr, int nr
 ) {
 #if !defined(__AVXVNNI__)
-    const __m256i v_xor80 = _mm256_set1_epi32((int)0x80808080u);
     const __m256i v_ones  = _mm256_set1_epi16(1);
     (void)cs_hi;
 #define OOD_AVX2_SDOT4(acc, a_s, a_abs, b) do { \
@@ -1941,19 +1940,19 @@ static inline void uk_avx2_i8_f32_8x32(
                     __m256i a3 = _mm256_set1_epi32(pah[3]);
                     c30 = _mm256_dpbusd_epi32(c30, a3, b0); c31 = _mm256_dpbusd_epi32(c31, a3, b1);
 #else
-                    __m256i as0 = _mm256_xor_si256(_mm256_set1_epi32(pah[0]), v_xor80);
+                    __m256i as0 = _mm256_set1_epi32((int)((uint32_t)pah[0] ^ 0x80808080u));
                     __m256i aa0 = _mm256_abs_epi8(as0);
                     OOD_AVX2_SDOT4(c00, as0, aa0, b0); OOD_AVX2_SDOT4(c01, as0, aa0, b1);
 
-                    __m256i as1 = _mm256_xor_si256(_mm256_set1_epi32(pah[1]), v_xor80);
+                    __m256i as1 = _mm256_set1_epi32((int)((uint32_t)pah[1] ^ 0x80808080u));
                     __m256i aa1 = _mm256_abs_epi8(as1);
                     OOD_AVX2_SDOT4(c10, as1, aa1, b0); OOD_AVX2_SDOT4(c11, as1, aa1, b1);
 
-                    __m256i as2 = _mm256_xor_si256(_mm256_set1_epi32(pah[2]), v_xor80);
+                    __m256i as2 = _mm256_set1_epi32((int)((uint32_t)pah[2] ^ 0x80808080u));
                     __m256i aa2 = _mm256_abs_epi8(as2);
                     OOD_AVX2_SDOT4(c20, as2, aa2, b0); OOD_AVX2_SDOT4(c21, as2, aa2, b1);
 
-                    __m256i as3 = _mm256_xor_si256(_mm256_set1_epi32(pah[3]), v_xor80);
+                    __m256i as3 = _mm256_set1_epi32((int)((uint32_t)pah[3] ^ 0x80808080u));
                     __m256i aa3 = _mm256_abs_epi8(as3);
                     OOD_AVX2_SDOT4(c30, as3, aa3, b0); OOD_AVX2_SDOT4(c31, as3, aa3, b1);
 #endif
@@ -1970,16 +1969,16 @@ static inline void uk_avx2_i8_f32_8x32(
                     if (rem_r > 1) { __m256i a1 = _mm256_set1_epi32(pah[1]); c10 = _mm256_dpbusd_epi32(c10, a1, b0); c11 = _mm256_dpbusd_epi32(c11, a1, b1); }
                     if (rem_r > 2) { __m256i a2 = _mm256_set1_epi32(pah[2]); c20 = _mm256_dpbusd_epi32(c20, a2, b0); c21 = _mm256_dpbusd_epi32(c21, a2, b1); }
 #else
-                    __m256i as0 = _mm256_xor_si256(_mm256_set1_epi32(pah[0]), v_xor80);
+                    __m256i as0 = _mm256_set1_epi32((int)((uint32_t)pah[0] ^ 0x80808080u));
                     __m256i aa0 = _mm256_abs_epi8(as0);
                     OOD_AVX2_SDOT4(c00, as0, aa0, b0); OOD_AVX2_SDOT4(c01, as0, aa0, b1);
                     if (rem_r > 1) {
-                        __m256i as1 = _mm256_xor_si256(_mm256_set1_epi32(pah[1]), v_xor80);
+                        __m256i as1 = _mm256_set1_epi32((int)((uint32_t)pah[1] ^ 0x80808080u));
                         __m256i aa1 = _mm256_abs_epi8(as1);
                         OOD_AVX2_SDOT4(c10, as1, aa1, b0); OOD_AVX2_SDOT4(c11, as1, aa1, b1);
                     }
                     if (rem_r > 2) {
-                        __m256i as2 = _mm256_xor_si256(_mm256_set1_epi32(pah[2]), v_xor80);
+                        __m256i as2 = _mm256_set1_epi32((int)((uint32_t)pah[2] ^ 0x80808080u));
                         __m256i aa2 = _mm256_abs_epi8(as2);
                         OOD_AVX2_SDOT4(c20, as2, aa2, b0); OOD_AVX2_SDOT4(c21, as2, aa2, b1);
                     }
@@ -2041,7 +2040,6 @@ static inline void uk_avx2_dual_i8_f32_8x32(
     float *cptr, int ldc, int mr, int nr
 ) {
 #if !defined(__AVXVNNI__)
-    const __m256i v_xor80 = _mm256_set1_epi32((int)0x80808080u);
     const __m256i v_ones  = _mm256_set1_epi16(1);
     (void)cs_hi; (void)cs_lo;
 #endif
@@ -2075,13 +2073,13 @@ static inline void uk_avx2_dual_i8_f32_8x32(
                         __m256i a2 = _mm256_set1_epi32(pah[2]); c20 = _mm256_dpbusd_epi32(c20, a2, b0); c21 = _mm256_dpbusd_epi32(c21, a2, b1);
                         __m256i a3 = _mm256_set1_epi32(pah[3]); c30 = _mm256_dpbusd_epi32(c30, a3, b0); c31 = _mm256_dpbusd_epi32(c31, a3, b1);
 #else
-                        __m256i as0 = _mm256_xor_si256(_mm256_set1_epi32(pah[0]), v_xor80); __m256i aa0 = _mm256_abs_epi8(as0);
+                        __m256i as0 = _mm256_set1_epi32((int)((uint32_t)pah[0] ^ 0x80808080u)); __m256i aa0 = _mm256_abs_epi8(as0);
                         OOD_AVX2_SDOT4(c00, as0, aa0, b0); OOD_AVX2_SDOT4(c01, as0, aa0, b1);
-                        __m256i as1 = _mm256_xor_si256(_mm256_set1_epi32(pah[1]), v_xor80); __m256i aa1 = _mm256_abs_epi8(as1);
+                        __m256i as1 = _mm256_set1_epi32((int)((uint32_t)pah[1] ^ 0x80808080u)); __m256i aa1 = _mm256_abs_epi8(as1);
                         OOD_AVX2_SDOT4(c10, as1, aa1, b0); OOD_AVX2_SDOT4(c11, as1, aa1, b1);
-                        __m256i as2 = _mm256_xor_si256(_mm256_set1_epi32(pah[2]), v_xor80); __m256i aa2 = _mm256_abs_epi8(as2);
+                        __m256i as2 = _mm256_set1_epi32((int)((uint32_t)pah[2] ^ 0x80808080u)); __m256i aa2 = _mm256_abs_epi8(as2);
                         OOD_AVX2_SDOT4(c20, as2, aa2, b0); OOD_AVX2_SDOT4(c21, as2, aa2, b1);
-                        __m256i as3 = _mm256_xor_si256(_mm256_set1_epi32(pah[3]), v_xor80); __m256i aa3 = _mm256_abs_epi8(as3);
+                        __m256i as3 = _mm256_set1_epi32((int)((uint32_t)pah[3] ^ 0x80808080u)); __m256i aa3 = _mm256_abs_epi8(as3);
                         OOD_AVX2_SDOT4(c30, as3, aa3, b0); OOD_AVX2_SDOT4(c31, as3, aa3, b1);
 #endif
                         pah += OOD_I8_MR; pbh += OOD_I8_NR;
@@ -2095,10 +2093,10 @@ static inline void uk_avx2_dual_i8_f32_8x32(
                         if (rem_r > 1) { __m256i a1 = _mm256_set1_epi32(pah[1]); c10 = _mm256_dpbusd_epi32(c10, a1, b0); c11 = _mm256_dpbusd_epi32(c11, a1, b1); }
                         if (rem_r > 2) { __m256i a2 = _mm256_set1_epi32(pah[2]); c20 = _mm256_dpbusd_epi32(c20, a2, b0); c21 = _mm256_dpbusd_epi32(c21, a2, b1); }
 #else
-                        __m256i as0 = _mm256_xor_si256(_mm256_set1_epi32(pah[0]), v_xor80); __m256i aa0 = _mm256_abs_epi8(as0);
+                        __m256i as0 = _mm256_set1_epi32((int)((uint32_t)pah[0] ^ 0x80808080u)); __m256i aa0 = _mm256_abs_epi8(as0);
                         OOD_AVX2_SDOT4(c00, as0, aa0, b0); OOD_AVX2_SDOT4(c01, as0, aa0, b1);
-                        if (rem_r > 1) { __m256i as1 = _mm256_xor_si256(_mm256_set1_epi32(pah[1]), v_xor80); __m256i aa1 = _mm256_abs_epi8(as1); OOD_AVX2_SDOT4(c10, as1, aa1, b0); OOD_AVX2_SDOT4(c11, as1, aa1, b1); }
-                        if (rem_r > 2) { __m256i as2 = _mm256_xor_si256(_mm256_set1_epi32(pah[2]), v_xor80); __m256i aa2 = _mm256_abs_epi8(as2); OOD_AVX2_SDOT4(c20, as2, aa2, b0); OOD_AVX2_SDOT4(c21, as2, aa2, b1); }
+                        if (rem_r > 1) { __m256i as1 = _mm256_set1_epi32((int)((uint32_t)pah[1] ^ 0x80808080u)); __m256i aa1 = _mm256_abs_epi8(as1); OOD_AVX2_SDOT4(c10, as1, aa1, b0); OOD_AVX2_SDOT4(c11, as1, aa1, b1); }
+                        if (rem_r > 2) { __m256i as2 = _mm256_set1_epi32((int)((uint32_t)pah[2] ^ 0x80808080u)); __m256i aa2 = _mm256_abs_epi8(as2); OOD_AVX2_SDOT4(c20, as2, aa2, b0); OOD_AVX2_SDOT4(c21, as2, aa2, b1); }
 #endif
                         pah += OOD_I8_MR; pbh += OOD_I8_NR;
                     }
@@ -2134,24 +2132,24 @@ static inline void uk_avx2_dual_i8_f32_8x32(
                         __m256i ah2 = _mm256_set1_epi32(pah[2]); l20 = _mm256_dpbusd_epi32(l20, ah2, bl0); l21 = _mm256_dpbusd_epi32(l21, ah2, bl1);
                         __m256i ah3 = _mm256_set1_epi32(pah[3]); l30 = _mm256_dpbusd_epi32(l30, ah3, bl0); l31 = _mm256_dpbusd_epi32(l31, ah3, bl1);
 #else
-                        __m256i als0 = _mm256_xor_si256(_mm256_set1_epi32(pal[0]), v_xor80); __m256i ala0 = _mm256_abs_epi8(als0);
+                        __m256i als0 = _mm256_set1_epi32((int)((uint32_t)pal[0] ^ 0x80808080u)); __m256i ala0 = _mm256_abs_epi8(als0);
                         OOD_AVX2_SDOT4(l00, als0, ala0, bh0); OOD_AVX2_SDOT4(l01, als0, ala0, bh1);
-                        __m256i als1 = _mm256_xor_si256(_mm256_set1_epi32(pal[1]), v_xor80); __m256i ala1 = _mm256_abs_epi8(als1);
+                        __m256i als1 = _mm256_set1_epi32((int)((uint32_t)pal[1] ^ 0x80808080u)); __m256i ala1 = _mm256_abs_epi8(als1);
                         OOD_AVX2_SDOT4(l10, als1, ala1, bh0); OOD_AVX2_SDOT4(l11, als1, ala1, bh1);
-                        __m256i als2 = _mm256_xor_si256(_mm256_set1_epi32(pal[2]), v_xor80); __m256i ala2 = _mm256_abs_epi8(als2);
+                        __m256i als2 = _mm256_set1_epi32((int)((uint32_t)pal[2] ^ 0x80808080u)); __m256i ala2 = _mm256_abs_epi8(als2);
                         OOD_AVX2_SDOT4(l20, als2, ala2, bh0); OOD_AVX2_SDOT4(l21, als2, ala2, bh1);
-                        __m256i als3 = _mm256_xor_si256(_mm256_set1_epi32(pal[3]), v_xor80); __m256i ala3 = _mm256_abs_epi8(als3);
+                        __m256i als3 = _mm256_set1_epi32((int)((uint32_t)pal[3] ^ 0x80808080u)); __m256i ala3 = _mm256_abs_epi8(als3);
                         OOD_AVX2_SDOT4(l30, als3, ala3, bh0); OOD_AVX2_SDOT4(l31, als3, ala3, bh1);
 
                         __m256i bl0 = _mm256_loadu_si256((const __m256i *)pbl);
                         __m256i bl1 = _mm256_loadu_si256((const __m256i *)(pbl + 8));
-                        __m256i ahs0 = _mm256_xor_si256(_mm256_set1_epi32(pah[0]), v_xor80); __m256i aha0 = _mm256_abs_epi8(ahs0);
+                        __m256i ahs0 = _mm256_set1_epi32((int)((uint32_t)pah[0] ^ 0x80808080u)); __m256i aha0 = _mm256_abs_epi8(ahs0);
                         OOD_AVX2_SDOT4(l00, ahs0, aha0, bl0); OOD_AVX2_SDOT4(l01, ahs0, aha0, bl1);
-                        __m256i ahs1 = _mm256_xor_si256(_mm256_set1_epi32(pah[1]), v_xor80); __m256i aha1 = _mm256_abs_epi8(ahs1);
+                        __m256i ahs1 = _mm256_set1_epi32((int)((uint32_t)pah[1] ^ 0x80808080u)); __m256i aha1 = _mm256_abs_epi8(ahs1);
                         OOD_AVX2_SDOT4(l10, ahs1, aha1, bl0); OOD_AVX2_SDOT4(l11, ahs1, aha1, bl1);
-                        __m256i ahs2 = _mm256_xor_si256(_mm256_set1_epi32(pah[2]), v_xor80); __m256i aha2 = _mm256_abs_epi8(ahs2);
+                        __m256i ahs2 = _mm256_set1_epi32((int)((uint32_t)pah[2] ^ 0x80808080u)); __m256i aha2 = _mm256_abs_epi8(ahs2);
                         OOD_AVX2_SDOT4(l20, ahs2, aha2, bl0); OOD_AVX2_SDOT4(l21, ahs2, aha2, bl1);
-                        __m256i ahs3 = _mm256_xor_si256(_mm256_set1_epi32(pah[3]), v_xor80); __m256i aha3 = _mm256_abs_epi8(ahs3);
+                        __m256i ahs3 = _mm256_set1_epi32((int)((uint32_t)pah[3] ^ 0x80808080u)); __m256i aha3 = _mm256_abs_epi8(ahs3);
                         OOD_AVX2_SDOT4(l30, ahs3, aha3, bl0); OOD_AVX2_SDOT4(l31, ahs3, aha3, bl1);
 #endif
                         pah += OOD_I8_MR; pal += OOD_I8_MR; pbh += OOD_I8_NR; pbl += OOD_I8_NR;
@@ -2169,19 +2167,19 @@ static inline void uk_avx2_dual_i8_f32_8x32(
                         if (rem_r > 1) { __m256i al1 = _mm256_set1_epi32(pal[1]), ah1 = _mm256_set1_epi32(pah[1]); l10 = _mm256_dpbusd_epi32(_mm256_dpbusd_epi32(l10, al1, bh0), ah1, bl0); l11 = _mm256_dpbusd_epi32(_mm256_dpbusd_epi32(l11, al1, bh1), ah1, bl1); }
                         if (rem_r > 2) { __m256i al2 = _mm256_set1_epi32(pal[2]), ah2 = _mm256_set1_epi32(pah[2]); l20 = _mm256_dpbusd_epi32(_mm256_dpbusd_epi32(l20, al2, bh0), ah2, bl0); l21 = _mm256_dpbusd_epi32(_mm256_dpbusd_epi32(l21, al2, bh1), ah2, bl1); }
 #else
-                        __m256i als0 = _mm256_xor_si256(_mm256_set1_epi32(pal[0]), v_xor80); __m256i ala0 = _mm256_abs_epi8(als0);
-                        __m256i ahs0 = _mm256_xor_si256(_mm256_set1_epi32(pah[0]), v_xor80); __m256i aha0 = _mm256_abs_epi8(ahs0);
+                        __m256i als0 = _mm256_set1_epi32((int)((uint32_t)pal[0] ^ 0x80808080u)); __m256i ala0 = _mm256_abs_epi8(als0);
+                        __m256i ahs0 = _mm256_set1_epi32((int)((uint32_t)pah[0] ^ 0x80808080u)); __m256i aha0 = _mm256_abs_epi8(ahs0);
                         OOD_AVX2_SDOT4(l00, als0, ala0, bh0); OOD_AVX2_SDOT4(l01, als0, ala0, bh1);
                         OOD_AVX2_SDOT4(l00, ahs0, aha0, bl0); OOD_AVX2_SDOT4(l01, ahs0, aha0, bl1);
                         if (rem_r > 1) {
-                            __m256i als1 = _mm256_xor_si256(_mm256_set1_epi32(pal[1]), v_xor80); __m256i ala1 = _mm256_abs_epi8(als1);
-                            __m256i ahs1 = _mm256_xor_si256(_mm256_set1_epi32(pah[1]), v_xor80); __m256i aha1 = _mm256_abs_epi8(ahs1);
+                            __m256i als1 = _mm256_set1_epi32((int)((uint32_t)pal[1] ^ 0x80808080u)); __m256i ala1 = _mm256_abs_epi8(als1);
+                            __m256i ahs1 = _mm256_set1_epi32((int)((uint32_t)pah[1] ^ 0x80808080u)); __m256i aha1 = _mm256_abs_epi8(ahs1);
                             OOD_AVX2_SDOT4(l10, als1, ala1, bh0); OOD_AVX2_SDOT4(l11, als1, ala1, bh1);
                             OOD_AVX2_SDOT4(l10, ahs1, aha1, bl0); OOD_AVX2_SDOT4(l11, ahs1, aha1, bl1);
                         }
                         if (rem_r > 2) {
-                            __m256i als2 = _mm256_xor_si256(_mm256_set1_epi32(pal[2]), v_xor80); __m256i ala2 = _mm256_abs_epi8(als2);
-                            __m256i ahs2 = _mm256_xor_si256(_mm256_set1_epi32(pah[2]), v_xor80); __m256i aha2 = _mm256_abs_epi8(ahs2);
+                            __m256i als2 = _mm256_set1_epi32((int)((uint32_t)pal[2] ^ 0x80808080u)); __m256i ala2 = _mm256_abs_epi8(als2);
+                            __m256i ahs2 = _mm256_set1_epi32((int)((uint32_t)pah[2] ^ 0x80808080u)); __m256i aha2 = _mm256_abs_epi8(ahs2);
                             OOD_AVX2_SDOT4(l20, als2, ala2, bh0); OOD_AVX2_SDOT4(l21, als2, ala2, bh1);
                             OOD_AVX2_SDOT4(l20, ahs2, aha2, bl0); OOD_AVX2_SDOT4(l21, ahs2, aha2, bl1);
                         }
@@ -5896,6 +5894,17 @@ static void ood_si8_stream_worker(uint32_t wid, size_t begin, size_t end, void *
     }
 }
 
+static inline int ood_has_hw_i8_dot(void) {
+#if (defined(__AVX512VNNI__) && defined(__AVX512F__)) || defined(__AVXVNNI__) || \
+    (defined(__aarch64__) && (defined(__ARM_FEATURE_MATMUL_INT8) || defined(__ARM_FEATURE_DOTPROD)))
+    return 1;
+#elif defined(__aarch64__) && defined(__linux__)
+    return (ood_arm64_runtime_caps() & (OOD_ARM_CAP_I8MM | OOD_ARM_CAP_DOTPROD)) ? 1 : 0;
+#else
+    return 0;
+#endif
+}
+
 static void ood_gemm_stream_dispatch(
     ood_cpu_pool_t *pool,
     ood_gemm_trans_t transA, ood_gemm_trans_t transB,
@@ -5905,6 +5914,22 @@ static void ood_gemm_stream_dispatch(
     int dual, int is_f16
 ) {
     if (M <= 0 || N <= 0) return;
+    /* Anti-regression: 3-term Dual-INT8 (Ah*Bh + Al*Bh + Ah*Bl) without hardware VNNI/DotProd/I8MM
+     * is physically capped at ~1/3 of native FP32 FMA throughput while also having lower precision.
+     * Route Dual-INT8 directly to exact native FP32 / FP16 on non-VNNI CPUs (unless forced). */
+    if (dual && !ood_has_hw_i8_dot()) {
+        const char *fe = getenv("OOD_FORCE_EMULATED_DUAL_I8");
+        if (!fe || fe[0] != '1') {
+            if (is_f16) {
+                ood_gemm_f16_native(pool, transA, transB, M, N, K, alpha,
+                                    (const uint16_t *)A, lda, (const uint16_t *)B, ldb, beta, C, ldc);
+            } else {
+                ood_gemm_f32(pool, transA, transB, M, N, K, alpha,
+                             (const float *)A, lda, (const float *)B, ldb, beta, C, ldc);
+            }
+            return;
+        }
+    }
     if (K <= 0 || alpha == 0.0f) {
         for (int i = 0; i < M; i++) {
             float *cr = C + (size_t)i * ldc;
