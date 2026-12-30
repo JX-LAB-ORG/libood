@@ -186,9 +186,21 @@ int main(void) {
     ood_gemm_f32(NULL, OOD_GEMM_NO_TRANS, OOD_GEMM_NO_TRANS, M, N, K, 1.0f, A, K, B, N, 0.0f, C_ref, N);
     double t_1c_fp32 = now_ms() - t0;
 
+    ood_gemm_channel_t ch0 = pr.best_f16_channel;
+    ood_gemm_channel_t ch1 = ch0;
+    const char *n0 = (ch0 == OOD_GEMM_CH_DUAL_I8) ? "DualI8" : "FP16_Native";
+    const char *n1 = n0;
+    double best_g = (ch0 == OOD_GEMM_CH_DUAL_I8) ? pr.gops_dual_i8 : pr.gops_fp16_native;
+    if (ch0 != OOD_GEMM_CH_DUAL_I8 && pr.gops_dual_i8 >= 0.65 * best_g) {
+        ch1 = OOD_GEMM_CH_DUAL_I8; n1 = "DualI8";
+    } else if (ch0 != OOD_GEMM_CH_FP16_NATIVE && pr.gops_fp16_native >= 0.65 * best_g) {
+        ch1 = OOD_GEMM_CH_FP16_NATIVE; n1 = "FP16_Native";
+    } else if (pr.gops_fp32 >= 0.65 * best_g) {
+        ch1 = OOD_GEMM_CH_FP32; n1 = "FP32";
+    }
     ood_gemm_channel_desc_t lanes2[2] = {
-        { .channel = OOD_GEMM_CH_FP16_NATIVE },
-        { .channel = OOD_GEMM_CH_DUAL_I8     }
+        { .channel = ch0 },
+        { .channel = ch1 }
     };
     ood_mchan_stats_t mst2;
     t0 = now_ms();
@@ -204,7 +216,8 @@ int main(void) {
         if (r > max_ref) max_ref = r;
     }
     float rel1k = (max_ref > 0.0f) ? (err1k / max_ref) : err1k;
-    printf("[4. 1024^3 Multi-Channel (FP16_Native + DualI8)] 1C-FP32=%.2fms | 2-Lane=%.2fms (%.2fx) | cols=%zu+%zu | wall=%.1f/%.1fms | imb=%.1f%% | max_err=%.2e (rel=%.2e)\n",
+    printf("[4. 1024^3 Multi-Channel (%s + %s)] 1C-FP32=%.2fms | 2-Lane=%.2fms (%.2fx) | cols=%zu+%zu | wall=%.1f/%.1fms | imb=%.1f%% | max_err=%.2e (rel=%.2e)\n",
+           n0, n1,
            t_1c_fp32, t_mc, t_1c_fp32 / t_mc,
            mst2.lane_items_done[0], mst2.lane_items_done[1],
            mst2.lane_wall_ms[0], mst2.lane_wall_ms[1],
