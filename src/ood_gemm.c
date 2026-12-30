@@ -5495,9 +5495,151 @@ typedef struct {
     int nc_step;
 } ood_f16_native_ctx_t;
 
+#if !defined(__AVX512FP16__) && !(defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC))
+/* Pack-time FP16->FP32 conversion for CPUs without native FP16 FMA (Zen 4, Ice Lake, AVX2+F16C, ARMv8.0-A):
+ * amortizes vcvtph2ps / vcvt_f32_f16 once per panel so the inner microkernel runs pure 2x-unrolled FMA
+ * (zero vcvtph2ps / vpermilps Port-5 bottleneck inside the K loop). */
+static void ood_pack_B_f16_to_f32(
+    int kc, int nc, ood_gemm_trans_t transB,
+    const uint16_t *B, int ldb,
+    float *packB
+) {
+    for (int jr = 0; jr < nc; jr += OOD_NR) {
+        int nr = (nc - jr < OOD_NR) ? (nc - jr) : OOD_NR;
+        float *dst = packB + (size_t)jr * (size_t)kc;
+        if (transB == OOD_GEMM_NO_TRANS) {
+            for (int k = 0; k < kc; k++) {
+                const uint16_t *brow = B + (size_t)k * ldb + jr;
+                int c = 0;
+#if defined(__AVX512F__)
+                if (nr == OOD_NR) {
+                    _mm512_storeu_ps(dst,      _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)brow)));
+                    _mm512_storeu_ps(dst + 16, _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(brow + 16))));
+                    c = OOD_NR;
+                } else {
+                    for (; c + 16 <= nr; c += 16)
+                        _mm512_storeu_ps(dst + c, _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(brow + c))));
+                }
+#elif defined(__AVX2__) && defined(__F16C__)
+                for (; c + 8 <= nr; c += 8)
+                    _mm256_storeu_ps(dst + c, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(brow + c))));
+#elif defined(__aarch64__)
+                for (; c + 4 <= nr; c += 4)
+                    vst1q_f32(dst + c, vcvt_f32_f16(vld1_f16((const __fp16 *)(brow + c))));
+#endif
+                for (; c < nr; c++) dst[c] = ood_fp16_to_f32_scalar(brow[c]);
+                for (; c < OOD_NR; c++) dst[c] = 0.0f;
+                dst += OOD_NR;
+            }
+        } else {
+            int k = 0;
+#if defined(__AVX512F__) || (defined(__AVX2__) && defined(__F16C__)) || defined(__aarch64__)
+            if (nr == OOD_NR) {
+                _Alignas(64) uint16_t tmp8[8 * 8];
+                for (; k + 8 <= kc; k += 8) {
+                    for (int c0 = 0; c0 < OOD_NR; c0 += 8) {
+                        const uint16_t *b0 = B + (size_t)(jr + c0 + 0) * ldb + k;
+                        const uint16_t *b1 = B + (size_t)(jr + c0 + 1) * ldb + k;
+                        const uint16_t *b2 = B + (size_t)(jr + c0 + 2) * ldb + k;
+                        const uint16_t *b3 = B + (size_t)(jr + c0 + 3) * ldb + k;
+                        const uint16_t *b4 = B + (size_t)(jr + c0 + 4) * ldb + k;
+                        const uint16_t *b5 = B + (size_t)(jr + c0 + 5) * ldb + k;
+                        const uint16_t *b6 = B + (size_t)(jr + c0 + 6) * ldb + k;
+                        const uint16_t *b7 = B + (size_t)(jr + c0 + 7) * ldb + k;
+                        ood_transpose_8x8_u16_store(b0, b1, b2, b3, b4, b5, b6, b7, tmp8, 8);
+                        for (int r = 0; r < 8; r++) {
+                            float *out = dst + (size_t)r * OOD_NR + c0;
+#if defined(__AVX2__) || defined(__AVX512F__)
+                            _mm256_storeu_ps(out, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(tmp8 + r * 8))));
+#else
+                            vst1q_f32(out,     vcvt_f32_f16(vld1_f16((const __fp16 *)(tmp8 + r * 8))));
+                            vst1q_f32(out + 4, vcvt_f32_f16(vld1_f16((const __fp16 *)(tmp8 + r * 8 + 4))));
+#endif
+                        }
+                    }
+                    dst += 8 * OOD_NR;
+                }
+            }
+#endif
+            for (; k < kc; k++) {
+                for (int c = 0; c < nr; c++) dst[c] = ood_fp16_to_f32_scalar(B[(size_t)(jr + c) * ldb + k]);
+                for (int c = nr; c < OOD_NR; c++) dst[c] = 0.0f;
+                dst += OOD_NR;
+            }
+        }
+    }
+}
+
+static void ood_pack_A_f16_to_f32(
+    int mc, int kc, ood_gemm_trans_t transA,
+    const uint16_t *A, int lda,
+    float *packA
+) {
+    for (int ir = 0; ir < mc; ir += OOD_MR) {
+        int mr = (mc - ir < OOD_MR) ? (mc - ir) : OOD_MR;
+        float *dst = packA + (size_t)ir * (size_t)kc;
+        if (transA == OOD_GEMM_TRANS) {
+            for (int k = 0; k < kc; k++) {
+                const uint16_t *arow = A + (size_t)k * lda + ir;
+                int r = 0;
+#if defined(__AVX512F__) || (defined(__AVX2__) && defined(__F16C__))
+                if (mr == OOD_MR) {
+                    _mm256_storeu_ps(dst, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)arow)));
+                    r = OOD_MR;
+                }
+#elif defined(__aarch64__)
+                if (mr == OOD_MR) {
+                    vst1q_f32(dst,     vcvt_f32_f16(vld1_f16((const __fp16 *)arow)));
+                    vst1q_f32(dst + 4, vcvt_f32_f16(vld1_f16((const __fp16 *)(arow + 4))));
+                    r = OOD_MR;
+                }
+#endif
+                for (; r < mr; r++) dst[r] = ood_fp16_to_f32_scalar(arow[r]);
+                for (; r < OOD_MR; r++) dst[r] = 0.0f;
+                dst += OOD_MR;
+            }
+        } else {
+            int k = 0;
+#if defined(__AVX512F__) || (defined(__AVX2__) && defined(__F16C__)) || defined(__aarch64__)
+            if (mr == OOD_MR) {
+                const uint16_t *a0 = A + (size_t)(ir + 0) * lda;
+                const uint16_t *a1 = A + (size_t)(ir + 1) * lda;
+                const uint16_t *a2 = A + (size_t)(ir + 2) * lda;
+                const uint16_t *a3 = A + (size_t)(ir + 3) * lda;
+                const uint16_t *a4 = A + (size_t)(ir + 4) * lda;
+                const uint16_t *a5 = A + (size_t)(ir + 5) * lda;
+                const uint16_t *a6 = A + (size_t)(ir + 6) * lda;
+                const uint16_t *a7 = A + (size_t)(ir + 7) * lda;
+                _Alignas(64) uint16_t tmp8[8 * 8];
+                for (; k + 8 <= kc; k += 8) {
+                    ood_transpose_8x8_u16_store(a0 + k, a1 + k, a2 + k, a3 + k,
+                                                a4 + k, a5 + k, a6 + k, a7 + k, tmp8, 8);
+                    for (int r = 0; r < 8; r++) {
+#if defined(__AVX2__) || defined(__AVX512F__)
+                        _mm256_storeu_ps(dst + r * OOD_MR, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(tmp8 + r * 8))));
+#else
+                        vst1q_f32(dst + r * OOD_MR,     vcvt_f32_f16(vld1_f16((const __fp16 *)(tmp8 + r * 8))));
+                        vst1q_f32(dst + r * OOD_MR + 4, vcvt_f32_f16(vld1_f16((const __fp16 *)(tmp8 + r * 8 + 4))));
+#endif
+                    }
+                    dst += 8 * OOD_MR;
+                }
+            }
+#endif
+            for (; k < kc; k++) {
+                for (int r = 0; r < mr; r++) dst[r] = ood_fp16_to_f32_scalar(A[(size_t)(ir + r) * lda + k]);
+                for (int r = mr; r < OOD_MR; r++) dst[r] = 0.0f;
+                dst += OOD_MR;
+            }
+        }
+    }
+}
+#endif
+
 static void ood_f16_native_worker(uint32_t wid, size_t begin, size_t end, void *vctx) {
     (void)wid;
     const ood_f16_native_ctx_t *g = (const ood_f16_native_ctx_t *)vctx;
+#if defined(__AVX512FP16__) || (defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC))
     ood_si8_tls_t *tls = ood_si8_get_tls();
     if (!tls) return;
     /* Reuse 64B-aligned pa_hi (16 KB = 64*128*2B) and pb_hi (64 KB = 256*128*2B) */
@@ -5536,6 +5678,49 @@ static void ood_f16_native_worker(uint32_t wid, size_t begin, size_t end, void *
             }
         }
     }
+#else
+    /* No hardware FP16 FMA (Zen 4 / Ice Lake / AVX2+F16C / ARMv8.0-A):
+     * convert FP16->FP32 once during panel packing into TLS FP32 scratch and run microkernel_8x32. */
+    if (!ensure_tls_pack()) return;
+    float *packA = t_packA;
+    float *packB = t_packB;
+    (void)ood_stream_pack_B_f16_native;
+    (void)ood_stream_pack_A_f16_native;
+    (void)uk_f16_native_f32_8x32;
+
+    for (size_t tj = begin; tj < end; tj++) {
+        int j0 = (int)tj * g->nc_step;
+        int nc = (g->N - j0 < g->nc_step) ? (g->N - j0) : g->nc_step;
+        for (int k0 = 0; k0 < g->K; k0 += OOD_KC) {
+            int kc = (g->K - k0 < OOD_KC) ? (g->K - k0) : OOD_KC;
+            float k_beta = (k0 == 0) ? g->beta : 1.0f;
+
+            const uint16_t *Bsub = (g->transB == OOD_GEMM_NO_TRANS)
+                ? (g->B + (size_t)k0 * g->ldb + j0)
+                : (g->B + (size_t)j0 * g->ldb + k0);
+            ood_pack_B_f16_to_f32(kc, nc, g->transB, Bsub, g->ldb, packB);
+
+            for (int i0 = 0; i0 < g->M; i0 += OOD_MC) {
+                int mc = (g->M - i0 < OOD_MC) ? (g->M - i0) : OOD_MC;
+                const uint16_t *Asub = (g->transA == OOD_GEMM_NO_TRANS)
+                    ? (g->A + (size_t)i0 * g->lda + k0)
+                    : (g->A + (size_t)k0 * g->lda + i0);
+                ood_pack_A_f16_to_f32(mc, kc, g->transA, Asub, g->lda, packA);
+
+                for (int jr = 0; jr < nc; jr += OOD_NR) {
+                    int nr = (nc - jr < OOD_NR) ? (nc - jr) : OOD_NR;
+                    const float *pb_strip = packB + (size_t)jr * (size_t)kc;
+                    for (int ir = 0; ir < mc; ir += OOD_MR) {
+                        int mr = (mc - ir < OOD_MR) ? (mc - ir) : OOD_MR;
+                        const float *pa_strip = packA + (size_t)ir * (size_t)kc;
+                        float *cptr = g->C + (size_t)(i0 + ir) * g->ldc + (j0 + jr);
+                        microkernel_8x32(kc, g->alpha, pa_strip, pb_strip, k_beta, cptr, g->ldc, mr, nr);
+                    }
+                }
+            }
+        }
+    }
+#endif
 }
 
 static void ood_gemm_f16_native_dispatch(
